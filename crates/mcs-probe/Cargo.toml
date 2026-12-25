@@ -1,0 +1,16 @@
+[package]
+name = "mcs-probe"
+description = "Independent 26.1.2 protocol probe / load client built on ghast-protocol, used to verify mcsrust end to end"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcs-probe"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+ghast-protocol = { version = "=0.9.0", default-features = false, features = ["v26_1"] }
+serde_json.workspace = true

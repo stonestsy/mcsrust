@@ -1,0 +1,17 @@
+[package]
+name = "mcs-protocol"
+description = "Wire protocol 775 (Minecraft Java Edition 26.1.2): framing, compression, encryption and packets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mcs-nbt = { path = "../mcs-nbt" }
+aes.workspace = true
+bytes.workspace = true
+cfb8.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

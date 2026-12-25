@@ -1,0 +1,9 @@
+[package]
+name = "mcs-data"
+description = "Static 26.1.2 / protocol 775 game data: registries, block states, items, entity types, sounds, tags"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

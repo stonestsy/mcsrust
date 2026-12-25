@@ -1,0 +1,86 @@
+# mcsrust 0.1.0 — Minecraft Java Edition 26.1.2 (protocol 775)
+# 完整配置说明见 docs/CONFIGURATION.md
+# 未知字段会导致启动失败（deny_unknown_fields）。
+
+# ------------------------------ 网络与服务器信息 ------------------------------
+
+# 监听地址（IP:端口）
+bind = "0.0.0.0:25565"
+
+# 服务器列表 MOTD
+motd = "A mcsrust server running Minecraft 26.1.2"
+
+# 最大在线人数（>= 1）
+max_players = 20
+
+# true = 正版会话验证（Mojang hasJoined），false = 离线模式
+online_mode = false
+
+# 在线模式使用的会话服务器
+session_server = "https://sessionserver.mojang.com"
+
+# 压缩阈值（字节）；-1 关闭压缩
+compression_threshold = 256
+
+# 客户端视距（区块半径，1..=32）
+view_distance = 8
+
+# 客户端模拟距离（1..=32，服务端内部限制 2..=12 用于随机刻/天气模拟）
+simulation_distance = 8
+
+# 实体追踪可见距离（方块）
+entity_view_distance = 64.0
+
+# F3 调试界面显示的服务端品牌
+brand = "mcsrust"
+
+# Tab 列表页眉/页脚（支持 § 旧版格式，留空则不发送）
+tab_header = ""
+tab_footer = ""
+
+# 64x64 PNG 服务器图标路径（留空则无图标）
+server_icon = ""
+
+# -------------------------------- 世界与存档 --------------------------------
+
+# 世界目录（存档、区域文件、玩家数据等都会写到这里）
+world = "world"
+
+# 新世界主世界生成器："noise"（种子化噪声地形）或 "flat"（超平坦）
+# 首次打开世界后会写入 <world>/mcsrust.meta，之后以持久化值为准
+level_type = "noise"
+
+# 固定世界种子；注释掉时首次创建随机生成并持久化
+# seed = 424242
+
+# 写入新区块的区域压缩："zlib"、"lz4" 或 "none"（读取会自动识别所有格式）
+region_compression = "zlib"
+
+# 世界难度：0 和平 / 1 简单 / 2 普通 / 3 困难
+difficulty = 2
+
+# 新玩家默认游戏模式：0 生存 / 1 创造 / 2 冒险 / 3 旁观
+game_mode = 0
+
+# 自动保存间隔（秒）；0 关闭自动保存
+save_interval = 300
+
+# 服务端 tick 速率（TPS，1..=100）
+tick_rate = 20
+
+# ------------------------------ 权限与访问控制 ------------------------------
+
+# 初始管理员名字列表（存在 ops.txt 时以文件为准）
+ops = []
+
+# 是否启用白名单
+white_list = false
+
+# 初始白名单条目（存在 whitelist.txt 时以文件为准）
+whitelist = []
+
+# 初始封禁名字列表（存在 banned.txt 时以文件为准）
+bans = []
+
+# 出生点保护半径（保留项，当前尚未强制生效）
+spawn_protection = 0

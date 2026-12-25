@@ -1,0 +1,17 @@
+[package]
+name = "mcs-world"
+description = "World model for the mcsrust server: chunks, 26.1 section encoding, Anvil storage, superflat generator, lighting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+mcs-data = { path = "../mcs-data" }
+mcs-nbt = { path = "../mcs-nbt" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mcs-protocol = { path = "../mcs-protocol" }

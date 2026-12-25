@@ -1,0 +1,33 @@
+[package]
+name = "mcs-server"
+description = "Production-grade Rust server for Minecraft Java Edition 26.1.2 (protocol 775)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcsrust"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+hex.workspace = true
+md-5.workspace = true
+mcs-data = { path = "../mcs-data" }
+mcs-nbt = { path = "../mcs-nbt" }
+mcs-protocol = { path = "../mcs-protocol" }
+mcs-world = { path = "../mcs-world" }
+rand.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

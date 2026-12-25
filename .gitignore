@@ -1,0 +1,6 @@
+/target/
+/world/
+/dist/
+/server.toml
+.screenshots/
+*.log

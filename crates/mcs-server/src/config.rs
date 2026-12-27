@@ -65,6 +65,22 @@ pub struct Config {
     pub entity_view_distance: f64,
     /// Session server used for online-mode `hasJoined` checks.
     pub session_server: String,
+    /// Enable the Source RCON remote console listener.
+    pub rcon_enabled: bool,
+    /// RCON listen port (bound on 0.0.0.0).
+    pub rcon_port: u16,
+    /// RCON password; required when `rcon_enabled` is true.
+    pub rcon_password: String,
+    /// Accept BungeeCord legacy IP forwarding (handshake host carries uuid + properties).
+    pub bungeecord: bool,
+    /// Enable Velocity modern forwarding (HMAC-SHA256 signed `velocity:player_info`).
+    pub velocity_enabled: bool,
+    /// Shared forwarding secret configured in `velocity.toml`.
+    pub velocity_secret: String,
+    /// Enable the GameSpy4 UDP query listener.
+    pub query_enabled: bool,
+    /// Query listen UDP port (bound on 0.0.0.0).
+    pub query_port: u16,
 }
 
 impl Default for Config {
@@ -96,6 +112,14 @@ impl Default for Config {
             server_icon: String::new(),
             entity_view_distance: 64.0,
             session_server: "https://sessionserver.mojang.com".to_string(),
+            rcon_enabled: false,
+            rcon_port: 25575,
+            rcon_password: String::new(),
+            bungeecord: false,
+            velocity_enabled: false,
+            velocity_secret: String::new(),
+            query_enabled: false,
+            query_port: 25565,
         }
     }
 }
@@ -182,6 +206,38 @@ impl Config {
         if mcs_world::RegionCompression::parse(&self.region_compression).is_none() {
             return Err(ConfigError::Invalid(
                 "region_compression must be \"zlib\", \"lz4\" or \"none\"".into(),
+            ));
+        }
+        if self.rcon_enabled {
+            if self.rcon_password.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "rcon_password must not be empty when rcon_enabled is true".into(),
+                ));
+            }
+            if self.rcon_port == 0 {
+                return Err(ConfigError::Invalid("rcon_port must be non-zero".into()));
+            }
+        }
+        if self.velocity_enabled {
+            if self.velocity_secret.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "velocity_secret must not be empty when velocity_enabled is true".into(),
+                ));
+            }
+            if self.online_mode {
+                return Err(ConfigError::Invalid(
+                    "velocity_enabled requires online_mode = false".into(),
+                ));
+            }
+            if self.bungeecord {
+                return Err(ConfigError::Invalid(
+                    "velocity_enabled and bungeecord are mutually exclusive".into(),
+                ));
+            }
+        }
+        if self.query_enabled && self.query_port == 0 {
+            return Err(ConfigError::Invalid(
+                "query_port must be non-zero when query_enabled is true".into(),
             ));
         }
         Ok(())

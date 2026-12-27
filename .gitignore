@@ -4,3 +4,4 @@
 /server.toml
 .screenshots/
 *.log
+/logs/

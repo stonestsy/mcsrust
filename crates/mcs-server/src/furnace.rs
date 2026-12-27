@@ -84,6 +84,105 @@ pub fn smelt_result(item_id: i32) -> Option<i32> {
     data::item_id(output)
 }
 
+/// Furnace-like block kind: plain furnace, blast furnace or smoker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmeltKind {
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+impl SmeltKind {
+    pub fn for_block(block_name: &str) -> SmeltKind {
+        match block_name {
+            "blast_furnace" => SmeltKind::BlastFurnace,
+            "smoker" => SmeltKind::Smoker,
+            _ => SmeltKind::Furnace,
+        }
+    }
+
+    /// Cook time in ticks (blast furnace and smoker are twice as fast).
+    pub fn cook_ticks(self) -> i32 {
+        match self {
+            SmeltKind::Furnace => 200,
+            SmeltKind::BlastFurnace | SmeltKind::Smoker => 100,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SmeltKind::Furnace => "Furnace",
+            SmeltKind::BlastFurnace => "Blast Furnace",
+            SmeltKind::Smoker => "Smoker",
+        }
+    }
+
+    pub fn menu_name(self) -> &'static str {
+        match self {
+            SmeltKind::Furnace => "furnace",
+            SmeltKind::BlastFurnace => "blast_furnace",
+            SmeltKind::Smoker => "smoker",
+        }
+    }
+}
+
+fn is_smoker_food(name: &str) -> bool {
+    matches!(
+        name,
+        "porkchop" | "beef" | "chicken" | "mutton" | "rabbit" | "cod" | "salmon" | "potato"
+            | "kelp"
+    )
+}
+
+fn is_blast_input(name: &str) -> bool {
+    matches!(
+        name,
+        "raw_iron"
+            | "iron_ore"
+            | "deepslate_iron_ore"
+            | "raw_gold"
+            | "gold_ore"
+            | "deepslate_gold_ore"
+            | "raw_copper"
+            | "copper_ore"
+            | "deepslate_copper_ore"
+            | "ancient_debris"
+            | "iron_sword"
+            | "iron_pickaxe"
+            | "iron_axe"
+            | "iron_shovel"
+            | "iron_hoe"
+            | "iron_helmet"
+            | "iron_chestplate"
+            | "iron_leggings"
+            | "iron_boots"
+            | "golden_sword"
+            | "golden_pickaxe"
+            | "golden_axe"
+            | "golden_shovel"
+            | "golden_hoe"
+            | "golden_helmet"
+            | "golden_chestplate"
+            | "golden_leggings"
+            | "golden_boots"
+    )
+}
+
+/// Smelting result for a specific furnace kind (blast furnace only ores/metals, smoker only
+/// food; plain furnace accepts every recipe).
+pub fn smelt_result_for(kind: SmeltKind, item_id: i32) -> Option<i32> {
+    let name = data::item_name(item_id)?;
+    let allowed = match kind {
+        SmeltKind::Furnace => true,
+        SmeltKind::BlastFurnace => is_blast_input(name),
+        SmeltKind::Smoker => is_smoker_food(name),
+    };
+    if !allowed {
+        return None;
+    }
+    smelt_result(item_id)
+}
+
 /// Smelting experience granted when the output is taken.
 pub fn smelt_xp(item_id: i32) -> f32 {
     let name = data::item_name(item_id).unwrap_or("");
@@ -250,6 +349,8 @@ impl Game {
     /// Opens the furnace window for a player.
     pub fn open_furnace(&mut self, uuid: &Uuid, dim: DimensionKind, pos: BlockPos) {
         let state = self.ensure_furnace(dim, pos);
+        let block_name = data::block_name(self.world.get_block(dim, pos.x, pos.y, pos.z));
+        let kind = SmeltKind::for_block(block_name);
         let pending = {
             let Some(player) = self.players.get_mut(uuid) else {
                 return;
@@ -276,12 +377,13 @@ impl Game {
                 slots: state.slots.to_vec(),
                 pos: Some(pos),
                 dim: Some(dim),
+                vehicle: None,
                 rename: String::new(),
             });
             player.send_cb(&cb::OpenScreen {
                 window_id,
-                inventory_type: data::menu_id("furnace").unwrap_or(14),
-                title: crate::text::plain_text_nbt("Furnace"),
+                inventory_type: data::menu_id(kind.menu_name()).unwrap_or(14),
+                title: crate::text::plain_text_nbt(kind.title()),
             });
             send_furnace_progress(player, window_id, &state);
             pending
@@ -380,6 +482,14 @@ impl Game {
             let Some(mut state) = self.furnaces.get(&(dim, pos)).cloned() else {
                 continue;
             };
+            let kind = SmeltKind::for_block(block_name);
+            let expected_cook = kind.cook_ticks();
+            if state.cook_total != expected_cook {
+                state.cook_total = expected_cook;
+                if state.cook_time > expected_cook {
+                    state.cook_time = expected_cook - 1;
+                }
+            }
             let was_lit = state.burn_time > 0;
             let was_active = state.cook_time > 0 || state.burn_time > 0;
             let mut slots_changed = false;
@@ -387,7 +497,7 @@ impl Game {
             let output_id = if input.is_empty() {
                 None
             } else {
-                smelt_result(input.item_id)
+                smelt_result_for(kind, input.item_id)
             };
             let smelting_possible = output_id
                 .is_some_and(|out| can_accept_output(&state.slots[2], out));

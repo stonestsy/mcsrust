@@ -98,7 +98,7 @@
 
 ### 可召唤生物（`<entity>`）
 
-`zombie`、`skeleton`、`creeper`、`cow`、`pig`、`sheep`、`chicken`、`villager`、`witch`（可带 `minecraft:` 前缀）
+`zombie`、`skeleton`、`creeper`、`spider`、`enderman`、`slime`、`iron_golem`、`cow`、`pig`、`sheep`、`chicken`、`villager`、`witch`（可带 `minecraft:` 前缀）
 
 ## 访问控制与管理
 
@@ -123,6 +123,10 @@ save-all
 stop
 ```
 
+## RCON 远程控制台
+
+启用 `rcon_enabled = true` 并设置 `rcon_password` 后，可使用任意支持 Source RCON 的工具（如 mcrcon）连接 `<主机>:<rcon_port>`。认证成功后发送的命令等价于控制台输入（权限等级 4），例如 `list`、`say hello`、`save-all`、`stop`。认证失败会立即断开连接。
+
 ## 相关玩家操作（非命令）
 
 | 操作 | 协议/按键 | 行为 |
@@ -130,7 +134,9 @@ stop
 | 丢弃物品 | Q（`player_action` 状态 4 / 3） | 丢弃手持 1 个 / 整组，生成掉落物实体（40 tick 拾取延迟） |
 | 释放使用中的物品 | 松开右键（`player_action` 状态 5） | 弓蓄力发射；取消未完成的弩装填 |
 | 副手交换 | F（`player_action` 状态 6） | 主手与副手槽（索引 45）交换 |
-| 右键交互 | `use_item_on` / `use_item` | 打开容器/工作站、放置方块、使用食物/药水/防具、拉弓/装填弩、投掷雪球/鸡蛋/末影珍珠/喷溅药水 |
+| 右键交互 | `use_item_on` / `use_item` | 打开容器/工作站（含发射器、投掷器、高炉、烟熏炉）、放置方块与告示牌、放置/编辑物品展示框、使用食物/药水/防具、拉弓/装填弩、投掷雪球/鸡蛋/末影珍珠/喷溅药水 |
+| 右键实体 | `use_entity` | 右键物品展示框：放入手持物品；已有物品时旋转展示角度 |
+| 编辑告示牌 | `update_sign` | 保存告示牌正反面各 4 行文本并同步给附近玩家 |
 | 左键攻击 | `attack` | 近战攻击生物/玩家，带攻击冷却与暴击判定 |
 | 挖掘 | `player_action` 状态 0/1/2 | 按硬度与工具计算挖掘时间，产出掉落物实体 |
 

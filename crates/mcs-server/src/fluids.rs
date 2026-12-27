@@ -144,8 +144,8 @@ fn set_block_with_light(game: &mut Game, dim: DimensionKind, pos: BlockPos, stat
     if old == state {
         return;
     }
-    let old_light = (data::block_light_emission(old), data::is_transparent(old));
-    let new_light = (data::block_light_emission(state), data::is_transparent(state));
+    let old_light = (data::block_light_emission(old), data::light_opacity(old));
+    let new_light = (data::block_light_emission(state), data::light_opacity(state));
     if game.apply_block_change(dim, pos, state) && old_light != new_light {
         game.send_light_updates(dim, &[pos]);
     }

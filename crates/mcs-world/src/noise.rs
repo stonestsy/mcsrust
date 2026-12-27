@@ -3,12 +3,14 @@
 //! * [`Perlin`] – classic 2D/3D gradient noise with a splitmix64-shuffled permutation table
 //!   and fractal Brownian motion helpers.
 //! * [`NoiseTerrain`] – layered terrain height (continents, hills, ridges, detail), a
-//!   temperature/humidity biome map, spaghetti caves carved with two 3D noise fields,
-//!   snow accumulation (layers 1..=8, drifts against raised ground and in hollows, frozen
-//!   water in snowy biomes), biome-specific vegetation (cross-chunk oaks, birches, spruces
-//!   and acacias, tall grass, ferns, flowers, mushrooms, cacti, dead bushes, sugar cane,
-//!   seagrass and kelp). Every column and feature is a pure function of `(seed, x, z)` so
-//!   chunks can be generated in any order and reproduce identically on every run.
+//!   temperature/humidity biome map, vanilla-like noise caves (large cheese caverns,
+//!   winding spaghetti tunnels, thin noodle caves, surface cave entrances, flooded
+//!   aquifers with a local water table and deep lava lakes), snow accumulation (layers
+//!   1..=8, drifts against raised ground and in hollows, frozen water in snowy biomes),
+//!   biome-specific vegetation (cross-chunk oaks, birches, spruces and acacias, tall
+//!   grass, ferns, flowers, mushrooms, cacti, dead bushes, sugar cane, seagrass and kelp).
+//!   Every column and feature is a pure function of `(seed, x, z)` so chunks can be
+//!   generated in any order and reproduce identically on every run.
 
 use mcs_data as data;
 
@@ -20,8 +22,16 @@ use crate::chunk::{Chunk, ChunkPos, DimensionInfo, Section, BIOME_VOLUME, SECTIO
 /// column whose highest solid block is at or above `WATER_LEVEL` is dry land.
 pub const WATER_LEVEL: i32 = 62;
 
-/// Half-width of the 3D noise slab pair used for spaghetti caves.
-const CAVE_WIDTH: f64 = 0.048;
+/// Half-width of the 3D noise slabs used for spaghetti caves.
+const CAVE_WIDTH: f64 = 0.056;
+/// Half-width of the noodle cave slabs (thin one-block passages).
+const NOODLE_WIDTH: f64 = 0.020;
+/// Blocks below a column surface kept solid unless a cave entrance opens the crust.
+const CAVE_CRUST: i32 = 7;
+/// Deep cave cells at or below this y are flooded with lava inside wet aquifers.
+const DEEP_LAVA_LEVEL: i32 = -54;
+/// Grid cell size (in blocks) used to anchor amethyst geodes underground.
+const GEODE_GRID: i32 = 80;
 
 /// Margin (in blocks) around a chunk used to evaluate trees rooted in neighbouring chunks,
 /// so canopies cross chunk borders seamlessly. Must be at least the largest canopy reach
@@ -291,6 +301,7 @@ struct Blocks {
     sand: u16,
     gravel: u16,
     water: u16,
+    lava: u16,
     ice: u16,
     snow_block: u16,
     podzol: u16,
@@ -334,6 +345,17 @@ struct Blocks {
     tall_seagrass: (u16, u16),
     kelp: u16,
     kelp_plant: u16,
+    dripstone_block: u16,
+    /// `pointed_dripstone` states: `[direction (0 = up, 1 = down)][thickness]` with
+    /// thickness `0 = tip, 1 = frustum, 2 = middle, 3 = base`.
+    dripstone: [[u16; 4]; 2],
+    smooth_basalt: u16,
+    calcite: u16,
+    amethyst_block: u16,
+    budding_amethyst: u16,
+    /// Amethyst bud states: `[size (0 = small, 1 = medium, 2 = large)][facing]` with
+    /// facing `0 = down, 1 = up, 2 = north, 3 = south, 4 = west, 5 = east`.
+    amethyst_bud: [[u16; 6]; 3],
 }
 
 fn state(name: &str) -> u16 {
@@ -366,6 +388,7 @@ impl Blocks {
             sand: state("sand"),
             gravel: state("gravel"),
             water: state("water"),
+            lava: state("lava"),
             ice: state("ice"),
             snow_block: state("snow_block"),
             podzol: state("podzol"),
@@ -409,6 +432,49 @@ impl Blocks {
             tall_seagrass: half_states("tall_seagrass"),
             kelp: state("kelp"),
             kelp_plant: state("kelp_plant"),
+            dripstone_block: state("dripstone_block"),
+            dripstone: [
+                ["tip", "frustum", "middle", "base"].map(|thickness| {
+                    data::state_by_property_pairs(
+                        "pointed_dripstone",
+                        &[
+                            ("thickness", thickness),
+                            ("vertical_direction", "up"),
+                            ("waterlogged", "false"),
+                        ],
+                    )
+                    .unwrap_or_else(|| state("pointed_dripstone"))
+                }),
+                ["tip", "frustum", "middle", "base"].map(|thickness| {
+                    data::state_by_property_pairs(
+                        "pointed_dripstone",
+                        &[
+                            ("thickness", thickness),
+                            ("vertical_direction", "down"),
+                            ("waterlogged", "false"),
+                        ],
+                    )
+                    .unwrap_or_else(|| state("pointed_dripstone"))
+                }),
+            ],
+            smooth_basalt: state("smooth_basalt"),
+            calcite: state("calcite"),
+            amethyst_block: state("amethyst_block"),
+            budding_amethyst: state("budding_amethyst"),
+            amethyst_bud: [
+                "small_amethyst_bud",
+                "medium_amethyst_bud",
+                "large_amethyst_bud",
+            ]
+            .map(|name| {
+                ["down", "up", "north", "south", "west", "east"].map(|facing| {
+                    data::state_by_property_pairs(
+                        name,
+                        &[("facing", facing), ("waterlogged", "false")],
+                    )
+                    .unwrap_or_else(|| state(name))
+                })
+            }),
         }
     }
 }
@@ -429,6 +495,14 @@ pub struct NoiseTerrain {
     bamboo: Perlin,
     cave_a: Perlin,
     cave_b: Perlin,
+    cave_noodle_a: Perlin,
+    cave_noodle_b: Perlin,
+    cave_cheese: Perlin,
+    cave_cheese_b: Perlin,
+    cave_entrance: Perlin,
+    aquifer_mask: Perlin,
+    aquifer_level: Perlin,
+    dripstone: Perlin,
     blocks: Blocks,
 }
 
@@ -452,6 +526,14 @@ impl NoiseTerrain {
             bamboo: Perlin::new(next()),
             cave_a: Perlin::new(next()),
             cave_b: Perlin::new(next()),
+            cave_noodle_a: Perlin::new(next()),
+            cave_noodle_b: Perlin::new(next()),
+            cave_cheese: Perlin::new(next()),
+            cave_cheese_b: Perlin::new(next()),
+            cave_entrance: Perlin::new(next()),
+            aquifer_mask: Perlin::new(next()),
+            aquifer_level: Perlin::new(next()),
+            dripstone: Perlin::new(next()),
             blocks: Blocks::new(),
         }
     }
@@ -588,21 +670,394 @@ impl NoiseTerrain {
         }
     }
 
-    /// Whether a block cell is carved out as part of a cave tunnel.
+    /// Raw spaghetti tunnel test: two crossing 3D noise slabs form long winding tubes.
+    fn spaghetti_at(&self, fx: f64, fy: f64, fz: f64, width: f64) -> bool {
+        let n1 = self.cave_a.noise3(fx / 36.0, fy / 24.0, fz / 36.0);
+        if n1.abs() > width {
+            return false;
+        }
+        let n2 = self.cave_b.noise3(fx / 36.0 + 31.7, fy / 24.0 + 17.3, fz / 36.0 + 9.1);
+        n2.abs() <= width
+    }
+
+    /// Raw noodle cave test: thin, tightly winding one-block passages.
+    fn noodle_at(&self, fx: f64, fy: f64, fz: f64, width: f64) -> bool {
+        let n1 = self.cave_noodle_a.noise3(fx / 13.0, fy / 12.0, fz / 13.0);
+        if n1.abs() > width {
+            return false;
+        }
+        let n2 = self.cave_noodle_b.noise3(fx / 13.0 + 21.0, fy / 12.0 - 14.0, fz / 13.0 + 7.0);
+        n2.abs() <= width
+    }
+
+    /// Cheese cavern test: a low-frequency 3D field plus a smaller detail octave.
+    fn cheese_at(&self, fx: f64, fy: f64, fz: f64, threshold: f64) -> bool {
+        let big = self.cave_cheese.noise3(fx / 62.0, fy / 40.0, fz / 62.0);
+        // The detail octave can add at most ~0.3, so skip it when clearly below.
+        if big + 0.32 < threshold {
+            return false;
+        }
+        big + 0.45 * self.cave_cheese_b.noise3(fx / 30.0 + 13.0, fy / 24.0 - 7.0, fz / 30.0 + 5.0)
+            > threshold
+    }
+
+    /// Cavern threshold at height `y`: slightly more caverns in the deepslate depths and
+    /// fewer near sea level.
+    fn cheese_threshold(y: f64) -> f64 {
+        if y < -40.0 {
+            0.47
+        } else if y > 40.0 {
+            0.58
+        } else {
+            0.52
+        }
+    }
+
+    /// Whether a block cell lies inside a cave system (cheese cavern, spaghetti tunnel or
+    /// noodle cave), ignoring the surface crust, cave entrances and aquifers.
     pub fn is_cave(&self, x: i32, y: i32, z: i32) -> bool {
         let fx = f64::from(x);
         let fy = f64::from(y);
         let fz = f64::from(z);
-        let n1 = self.cave_a.noise3(fx / 26.0, fy / 18.0, fz / 26.0);
-        if n1.abs() > CAVE_WIDTH {
+        if self.spaghetti_at(fx, fy, fz, CAVE_WIDTH) {
+            return true;
+        }
+        if self.noodle_at(fx, fy, fz, NOODLE_WIDTH) {
+            return true;
+        }
+        self.cheese_at(fx, fy, fz, Self::cheese_threshold(fy))
+    }
+
+    /// Strength (`0..=1`) of the surface cave-entrance mask at a column: cave tunnels
+    /// widen and may breach the surface crust where this is positive.
+    fn entrance_strength(&self, x: i32, z: i32) -> f64 {
+        let fx = f64::from(x);
+        let fz = f64::from(z);
+        let n = self
+            .cave_entrance
+            .fbm2(fx / 80.0 + 4.1, fz / 80.0 - 6.3, 2, 2.0, 0.5);
+        smoothstep(0.10, 0.38, n)
+    }
+
+    /// Whether the cave system carves the block at `(wx, y, wz)` in a column whose solid
+    /// surface is `top`. The top [`CAVE_CRUST`] blocks stay intact except where a surface
+    /// entrance zone widens a cave through the crust; flooded seabed columns are never
+    /// opened from below.
+    fn cave_carves(&self, wx: i32, y: i32, wz: i32, top: i32) -> bool {
+        let depth = top - y;
+        if depth >= CAVE_CRUST {
+            return self.is_cave(wx, y, wz);
+        }
+        if depth < 0 || top <= WATER_LEVEL {
             return false;
         }
-        let n2 = self.cave_b.noise3(
-            fx / 26.0 + 31.7,
-            fy / 18.0 + 17.3,
-            fz / 26.0 + 9.1,
-        );
-        n2.abs() <= CAVE_WIDTH
+        let strength = self.entrance_strength(wx, wz);
+        if strength <= 0.0 {
+            return false;
+        }
+        let fx = f64::from(wx);
+        let fy = f64::from(y);
+        let fz = f64::from(wz);
+        // Tunnels widen approaching the surface so openings read as cave mouths.
+        let widen = 1.0 + 1.0 * strength;
+        if self.spaghetti_at(fx, fy, fz, CAVE_WIDTH * widen) {
+            return true;
+        }
+        if self.noodle_at(fx, fy, fz, NOODLE_WIDTH * widen) {
+            return true;
+        }
+        let threshold = Self::cheese_threshold(fy) - 0.16 * strength;
+        self.cheese_at(fx, fy, fz, threshold)
+    }
+
+    /// Local aquifer water table height for a column, or `None` in dry regions. Flooded
+    /// regions fill carved cave cells at or below the table with water.
+    fn aquifer_table(&self, wx: i32, wz: i32) -> Option<i32> {
+        let fx = f64::from(wx);
+        let fz = f64::from(wz);
+        let mask = self
+            .aquifer_mask
+            .fbm2(fx / 120.0 - 8.7, fz / 120.0 + 4.9, 2, 2.0, 0.5);
+        if mask < 0.14 {
+            return None;
+        }
+        let level = self
+            .aquifer_level
+            .fbm2(fx / 64.0 + 5.3, fz / 64.0 - 2.1, 2, 2.0, 0.5);
+        Some((24.0 + level * 30.0).clamp(2.0, 50.0) as i32)
+    }
+
+    /// Whether the deepest caves at this column hold lava (dry regions only, so water and
+    /// lava never touch at the y = -54 boundary).
+    fn deep_lava_at(&self, wx: i32, wz: i32) -> bool {
+        let fx = f64::from(wx);
+        let fz = f64::from(wz);
+        self.aquifer_mask
+            .fbm2(fx / 130.0 + 71.0, fz / 130.0 - 33.0, 2, 2.0, 0.5)
+            > 0.05
+    }
+
+    /// Whether a cave entrance removes the top block of the column at `(x, z)`.
+    fn surface_carved(&self, x: i32, z: i32) -> bool {
+        let top = self.height_at(x, z);
+        top > WATER_LEVEL && self.cave_carves(x, top, z, top)
+    }
+
+    /// Adds vanilla-like cave contents after the terrain columns are carved: pointed
+    /// dripstone clusters in dripstone regions and amethyst geodes deep underground.
+    fn decorate_caves(
+        &self,
+        blocks: &mut [Vec<u16>],
+        info: &DimensionInfo,
+        pos: ChunkPos,
+        column_top: &[i32; 256],
+    ) {
+        let (origin_x, origin_z) = pos.block_origin();
+        let drip_block = self.blocks.dripstone_block;
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let wx = origin_x + lx as i32;
+                let wz = origin_z + lz as i32;
+                let top = column_top[lz * 16 + lx];
+                let fx = f64::from(wx);
+                let fz = f64::from(wz);
+                let region = self
+                    .dripstone
+                    .fbm2(fx / 130.0 + 3.7, fz / 130.0 - 8.1, 2, 2.0, 0.5);
+                if region < 0.16 {
+                    continue;
+                }
+                let strength = smoothstep(0.16, 0.48, region);
+                let lowest = info.min_y + 6;
+                let highest = top - CAVE_CRUST - 1;
+                let mut y = lowest;
+                while y <= highest {
+                    if get_block(blocks, info, lx as i32, y, lz as i32) == 0 {
+                        let below = get_block(blocks, info, lx as i32, y - 1, lz as i32);
+                        let above = get_block(blocks, info, lx as i32, y + 1, lz as i32);
+                        let stoneish = |s: u16| {
+                            let n = data::block_name(s);
+                            n == "stone" || n == "deepslate"
+                        };
+                        if stoneish(below) && above == 0 {
+                            // Stalagmite growing up from a cave floor.
+                            let h = hash2(
+                                wx.wrapping_add(y.wrapping_mul(31)),
+                                wz,
+                                self.seed ^ 0xd81b,
+                            );
+                            if (h % 1000) as f64 > 240.0 * strength {
+                                if (h >> 24) % 100 < 35 {
+                                    put_block(blocks, info, lx as i32, y - 1, lz as i32, drip_block);
+                                }
+                            } else {
+                                let len = 1 + ((h >> 12) % 3) as i32;
+                                let clear = (0..len).all(|k| {
+                                    get_block(blocks, info, lx as i32, y + k, lz as i32) == 0
+                                });
+                                if clear {
+                                    for k in 0..len {
+                                        let thickness = if k + 1 == len {
+                                            0
+                                        } else if k == 0 {
+                                            3
+                                        } else if k + 2 == len {
+                                            1
+                                        } else {
+                                            2
+                                        };
+                                        put_block(
+                                            blocks,
+                                            info,
+                                            lx as i32,
+                                            y + k,
+                                            lz as i32,
+                                            self.blocks.dripstone[0][thickness],
+                                        );
+                                    }
+                                    if (h >> 20) % 100 < 45 {
+                                        put_block(blocks, info, lx as i32, y - 1, lz as i32, drip_block);
+                                    }
+                                    y += len;
+                                    continue;
+                                }
+                            }
+                        } else if stoneish(above) && below == 0 {
+                            // Stalactite hanging down from a cave ceiling.
+                            let h = hash2(
+                                wx,
+                                wz.wrapping_add(y.wrapping_mul(17)),
+                                self.seed ^ 0xd81c,
+                            );
+                            if (h % 1000) as f64 <= 220.0 * strength {
+                                let len = 1 + ((h >> 12) % 3) as i32;
+                                let clear = (0..len).all(|k| {
+                                    get_block(blocks, info, lx as i32, y - k, lz as i32) == 0
+                                });
+                                if clear {
+                                    for k in 0..len {
+                                        let thickness = if k + 1 == len {
+                                            0
+                                        } else if k == 0 {
+                                            3
+                                        } else if k + 2 == len {
+                                            1
+                                        } else {
+                                            2
+                                        };
+                                        put_block(
+                                            blocks,
+                                            info,
+                                            lx as i32,
+                                            y - k,
+                                            lz as i32,
+                                            self.blocks.dripstone[1][thickness],
+                                        );
+                                    }
+                                    if (h >> 20) % 100 < 45 {
+                                        put_block(blocks, info, lx as i32, y + 1, lz as i32, drip_block);
+                                    }
+                                    y += 1;
+                                    continue;
+                                }
+                            } else if (h >> 24) % 100 < 35 {
+                                put_block(blocks, info, lx as i32, y + 1, lz as i32, drip_block);
+                            }
+                        }
+                    }
+                    y += 1;
+                }
+            }
+        }
+        self.place_geodes(blocks, info, pos);
+    }
+
+    /// Places occasional amethyst geodes (smooth basalt shell, calcite ring, amethyst
+    /// lining with buds and budding blocks around a hollow core) deep underground.
+    fn place_geodes(&self, blocks: &mut [Vec<u16>], info: &DimensionInfo, pos: ChunkPos) {
+        const MAX_R: i32 = 6;
+        let (ox, oz) = pos.block_origin();
+        let gx0 = (ox - MAX_R).div_euclid(GEODE_GRID);
+        let gx1 = (ox + 16 + MAX_R).div_euclid(GEODE_GRID);
+        let gz0 = (oz - MAX_R).div_euclid(GEODE_GRID);
+        let gz1 = (oz + 16 + MAX_R).div_euclid(GEODE_GRID);
+        for gx in gx0..=gx1 {
+            for gz in gz0..=gz1 {
+                let h = hash2(gx, gz, self.seed ^ 0x6e0d);
+                if h % 100 >= 38 {
+                    continue;
+                }
+                let ax = gx * GEODE_GRID + 12 + ((h >> 8) % (GEODE_GRID as u64 - 24)) as i32;
+                let az = gz * GEODE_GRID + 12 + ((h >> 20) % (GEODE_GRID as u64 - 24)) as i32;
+                let ay = -46 + ((h >> 32) % 58) as i32;
+                let rx = 4 + ((h >> 40) % 3) as i32;
+                let ry = 3 + ((h >> 43) % 3) as i32;
+                let rz = 4 + ((h >> 46) % 3) as i32;
+                if ax + rx < ox || ax - rx >= ox + 16 || az + rz < oz || az - rz >= oz + 16 {
+                    continue;
+                }
+                // Keep geodes well below a land surface at the centre and the four rims.
+                let underground = [(ax, az), (ax + rx, az), (ax - rx, az), (ax, az + rz), (ax, az - rz)]
+                    .iter()
+                    .all(|&(x, z)| {
+                        let t = self.height_at(x, z);
+                        t > WATER_LEVEL && t >= ay + ry + 10
+                    });
+                if !underground {
+                    continue;
+                }
+                let (rx_f, ry_f, rz_f) = (rx as f64, ry as f64, rz as f64);
+                let norm = |dx: i32, dy: i32, dz: i32| -> f64 {
+                    let nx = f64::from(dx) / rx_f;
+                    let ny = f64::from(dy) / ry_f;
+                    let nz = f64::from(dz) / rz_f;
+                    (nx * nx + ny * ny + nz * nz).sqrt()
+                };
+                for dy in -ry..=ry {
+                    for dz in -rz..=rz {
+                        for dx in -rx..=rx {
+                            let d = norm(dx, dy, dz);
+                            if d > 1.0 {
+                                continue;
+                            }
+                            let (lx, lz) = (ax + dx - ox, az + dz - oz);
+                            if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+                                continue;
+                            }
+                            let wy = ay + dy;
+                            let cur = get_block(blocks, info, lx, wy, lz);
+                            let cur_name = data::block_name(cur);
+                            if cur_name != "stone" && cur_name != "deepslate" {
+                                continue;
+                            }
+                            let state = if d < 0.34 {
+                                0
+                            } else if d < 0.56 {
+                                self.blocks.amethyst_block
+                            } else if d < 0.78 {
+                                self.blocks.calcite
+                            } else {
+                                self.blocks.smooth_basalt
+                            };
+                            put_block(blocks, info, lx, wy, lz, state);
+                        }
+                    }
+                }
+                // Buds and budding blocks on the amethyst lining facing the hollow core.
+                const FACINGS: [(i32, i32, i32, usize); 6] = [
+                    (0, -1, 0, 0),
+                    (0, 1, 0, 1),
+                    (0, 0, -1, 2),
+                    (0, 0, 1, 3),
+                    (-1, 0, 0, 4),
+                    (1, 0, 0, 5),
+                ];
+                for dy in -ry..=ry {
+                    for dz in -rz..=rz {
+                        for dx in -rx..=rx {
+                            let d = norm(dx, dy, dz);
+                            if !(0.34..0.58).contains(&d) {
+                                continue;
+                            }
+                            let (lx, lz) = (ax + dx - ox, az + dz - oz);
+                            if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+                                continue;
+                            }
+                            let wy = ay + dy;
+                            if get_block(blocks, info, lx, wy, lz) != self.blocks.amethyst_block {
+                                continue;
+                            }
+                            let mut facing = None;
+                            for &(ex, ey, ez, idx) in &FACINGS {
+                                let nd = norm(dx + ex, dy + ey, dz + ez);
+                                if nd < 0.34
+                                    && get_block(blocks, info, lx + ex, wy + ey, lz + ez) == 0
+                                {
+                                    facing = Some(idx);
+                                    break;
+                                }
+                            }
+                            let Some(idx) = facing else { continue };
+                            let bh = hash2(
+                                ax + dx,
+                                az + dz + wy.wrapping_mul(13),
+                                self.seed ^ 0x6e0e,
+                            );
+                            let roll = bh % 100;
+                            let state = if roll < 14 {
+                                self.blocks.budding_amethyst
+                            } else if roll < 42 {
+                                let size = ((bh >> 8) % 3) as usize;
+                                self.blocks.amethyst_bud[size][idx]
+                            } else {
+                                continue;
+                            };
+                            put_block(blocks, info, lx, wy, lz, state);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Snow layer depth (0 = none, 1..=8) for a land column.
@@ -737,6 +1192,8 @@ impl NoiseTerrain {
         //    evaluated with the same result in every chunk they overlap.
         let mut tops = [info.min_y; PADDED * PADDED];
         let mut biomes = [Biome::Plains; PADDED * PADDED];
+        // Columns whose top block is removed by a cave entrance (no trees grow there).
+        let mut cave_open = [false; PADDED * PADDED];
         for pz in 0..PADDED {
             for px in 0..PADDED {
                 let wx = origin_x + px as i32 - TREE_PAD;
@@ -744,6 +1201,8 @@ impl NoiseTerrain {
                 let top = self.height_at(wx, wz);
                 tops[pz * PADDED + px] = top;
                 biomes[pz * PADDED + px] = self.biome_at(wx, wz, top);
+                cave_open[pz * PADDED + px] =
+                    top > WATER_LEVEL && self.cave_carves(wx, top, wz, top);
             }
         }
         let mut column_top = [info.min_y; 256];
@@ -827,7 +1286,15 @@ impl NoiseTerrain {
                     _ => self.blocks.dirt,
                 };
 
-                let cave_top = top - 7;
+                // Flooded aquifers: in wet regions carved cells up to a local water table
+                // hold water; dry regions may hold lava in the deepest caves (y <= -54).
+                let aquifer = if top > WATER_LEVEL {
+                    self.aquifer_table(wx, wz)
+                } else {
+                    None
+                };
+                let deep_lava = aquifer.is_none() && self.deep_lava_at(wx, wz);
+                let mut surface_carved = false;
                 for y in info.min_y..=top {
                     let state = if y == info.min_y {
                         self.blocks.bedrock
@@ -840,9 +1307,20 @@ impl NoiseTerrain {
                     } else {
                         self.blocks.stone
                     };
-                    // Spaghetti caves: keep a solid floor above bedrock and a roof below the
-                    // surface so water and terrain shape stay intact.
-                    if y > info.min_y + 4 && y <= cave_top && self.is_cave(wx, y, wz) {
+                    // Noise caves: keep a solid floor above bedrock; the surface crust is
+                    // only breached by cave entrances, and water/lava floods aquifers.
+                    if y > info.min_y + 4 && self.cave_carves(wx, y, wz, top) {
+                        if y == top {
+                            surface_carved = true;
+                        }
+                        let liquid = match aquifer {
+                            Some(table) if y <= table => self.blocks.water,
+                            None if deep_lava && y <= DEEP_LAVA_LEVEL => self.blocks.lava,
+                            _ => 0,
+                        };
+                        if liquid != 0 {
+                            put_block(&mut blocks, info, lx as i32, y, lz as i32, liquid);
+                        }
                         continue;
                     }
                     put_block(&mut blocks, info, lx as i32, y, lz as i32, state);
@@ -874,7 +1352,7 @@ impl NoiseTerrain {
                             );
                         }
                     }
-                } else if snow_layers > 0 {
+                } else if snow_layers > 0 && !surface_carved {
                     put_block(
                         &mut blocks,
                         info,
@@ -887,6 +1365,9 @@ impl NoiseTerrain {
             }
         }
 
+        // 1a. Cave contents: dripstone clusters and amethyst geodes.
+        self.decorate_caves(&mut blocks, info, pos, &column_top);
+
         // 1b. Ore veins in stone and deepslate.
         self.place_ores(&mut blocks, info, pos, &column_top);
 
@@ -898,17 +1379,18 @@ impl NoiseTerrain {
                 let wz = origin_z + pz as i32 - TREE_PAD;
                 let top = tops[pz * PADDED + px];
                 let biome = biomes[pz * PADDED + px];
-                if top < WATER_LEVEL + 1 || top > 104 {
+                if top < WATER_LEVEL + 1 || top > 104 || cave_open[pz * PADDED + px] {
                     continue;
                 }
                 let Some(mut kind) = self.tree_for(biome, wx, wz) else {
                     continue;
                 };
-                // A 2×2 jungle giant needs solid dry ground under all four trunk columns.
+                // A 2×2 jungle giant needs solid dry ground under all four trunk columns
+                // and no cave entrance at its base.
                 if kind == TreeKind::JungleBig {
                     let ground_ok = [(1, 0), (0, 1), (1, 1)].iter().all(|&(dx, dz)| {
                         let h = self.height_at(wx + dx, wz + dz);
-                        (WATER_LEVEL + 1..=104).contains(&h)
+                        (WATER_LEVEL + 1..=104).contains(&h) && !self.surface_carved(wx + dx, wz + dz)
                     });
                     if !ground_ok {
                         kind = TreeKind::JungleSmall;

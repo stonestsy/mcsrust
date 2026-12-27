@@ -123,7 +123,7 @@ fn restore_item(slots: &mut [ItemStack], idx: usize, item: ItemStack) {
 }
 
 /// Tries to push one item into a container block at `pos`.
-fn push_into_block(game: &mut Game, dim: DimensionKind, pos: BlockPos, item: &mut ItemStack) -> bool {
+pub(crate) fn push_into_block(game: &mut Game, dim: DimensionKind, pos: BlockPos, item: &mut ItemStack) -> bool {
     let state = game.world.get_block(dim, pos.x, pos.y, pos.z);
     let name = data::block_name(state);
     match name {
@@ -145,7 +145,8 @@ fn push_into_block(game: &mut Game, dim: DimensionKind, pos: BlockPos, item: &mu
         }
         "furnace" | "blast_furnace" | "smoker" => {
             let mut furnace = game.ensure_furnace(dim, pos);
-            let moved = if crate::furnace::smelt_result(item.item_id).is_some() {
+            let kind = crate::furnace::SmeltKind::for_block(name);
+            let moved = if crate::furnace::smelt_result_for(kind, item.item_id).is_some() {
                 insert_slots(&mut furnace.slots[0..1], item)
             } else if crate::furnace::fuel_ticks(item.item_id) > 0 {
                 insert_slots(&mut furnace.slots[1..2], item)
@@ -154,6 +155,14 @@ fn push_into_block(game: &mut Game, dim: DimensionKind, pos: BlockPos, item: &mu
             };
             if moved {
                 game.store_furnace(dim, pos, &furnace);
+            }
+            moved
+        }
+        "dispenser" | "dropper" => {
+            let mut dispenser = game.ensure_dispenser(dim, pos);
+            let moved = insert_slots(&mut dispenser.slots, item);
+            if moved {
+                game.store_dispenser(dim, pos, &dispenser);
             }
             moved
         }
@@ -227,6 +236,20 @@ fn try_pull_from_block(
                 false
             }
         }
+        "dispenser" | "dropper" => {
+            let order = [0usize, 1, 2, 3, 4, 5, 6, 7, 8];
+            let mut dispenser = game.ensure_dispenser(dim, pos);
+            let Some((idx, mut item)) = take_one(&mut dispenser.slots, &order) else {
+                return false;
+            };
+            if insert_slots(dest, &mut item) {
+                game.store_dispenser(dim, pos, &dispenser);
+                true
+            } else {
+                restore_item(&mut dispenser.slots, idx, item);
+                false
+            }
+        }
         "brewing_stand" => {
             let order = [1usize, 2, 3, 0, 4];
             let mut brew = game.ensure_brewing(dim, pos);
@@ -259,6 +282,53 @@ fn facing_offset(name: &str, facing: &str) -> (i32, i32, i32) {
 }
 
 impl Game {
+    /// Pulls one dropped item entity resting on top of the hopper into its slots.
+    fn suck_item_entities(&mut self, dim: DimensionKind, pos: BlockPos, slots: &mut [ItemStack; 5]) -> bool {
+        let min_x = f64::from(pos.x);
+        let min_y = f64::from(pos.y) + 1.0;
+        let min_z = f64::from(pos.z);
+        let candidates: Vec<i32> = self
+            .dropped_items
+            .values()
+            .filter(|i| {
+                i.dim == dim
+                    && i.x >= min_x
+                    && i.x < min_x + 1.0
+                    && i.y >= min_y
+                    && i.y < min_y + 1.5
+                    && i.z >= min_z
+                    && i.z < min_z + 1.0
+            })
+            .map(|i| i.id)
+            .collect();
+        for id in candidates {
+            let Some(mut item) = self.dropped_items.get(&id).cloned() else {
+                continue;
+            };
+            let mut one = item.stack.clone();
+            one.count = 1;
+            if !insert_slots(slots, &mut one) {
+                continue;
+            }
+            item.stack.count -= 1;
+            if item.stack.count <= 0 {
+                self.dropped_items.remove(&id);
+                let remove = mcs_protocol::packet::encode(&mcs_protocol::packet::play::cb::RemoveEntities {
+                    entity_ids: vec![id],
+                });
+                for p in self.players.values_mut() {
+                    if p.known_entities.remove(&id) {
+                        let _ = p.send(remove.clone());
+                    }
+                }
+            } else if let Some(entry) = self.dropped_items.get_mut(&id) {
+                entry.stack = item.stack;
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn ensure_hopper(&mut self, dim: DimensionKind, pos: BlockPos) -> HopperState {
         if let Some(state) = self.hoppers.get(&(dim, pos)) {
             return state.clone();
@@ -313,6 +383,7 @@ impl Game {
             slots: state.slots.to_vec(),
             pos: Some(pos),
             dim: Some(dim),
+            vehicle: None,
             rename: String::new(),
         });
         player.send_cb(&cb::OpenScreen {
@@ -420,6 +491,9 @@ impl Game {
             if !pushed {
                 let above = pos.offset(0, 1, 0);
                 pulled = try_pull_from_block(self, dim, above, &mut state.slots);
+                if !pulled {
+                    pulled = self.suck_item_entities(dim, pos, &mut state.slots);
+                }
             }
             if pushed || pulled {
                 state.cooldown = 8;

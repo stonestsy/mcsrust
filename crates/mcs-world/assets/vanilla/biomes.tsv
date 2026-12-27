@@ -1,0 +1,65 @@
+minecraft:badlands	2	0	none	cave,cave_extra_underground,canyon
+minecraft:bamboo_jungle	0.95	1	none	cave,cave_extra_underground,canyon
+minecraft:basalt_deltas	2	0	none	nether_cave
+minecraft:beach	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:birch_forest	0.6	1	none	cave,cave_extra_underground,canyon
+minecraft:cherry_grove	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:cold_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:crimson_forest	2	0	none	nether_cave
+minecraft:dark_forest	0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:deep_cold_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:deep_dark	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:deep_frozen_ocean	0.5	1	frozen	cave,cave_extra_underground,canyon
+minecraft:deep_lukewarm_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:deep_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:desert	2	0	none	cave,cave_extra_underground,canyon
+minecraft:dripstone_caves	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:end_barrens	0.5	0	none	
+minecraft:end_highlands	0.5	0	none	
+minecraft:end_midlands	0.5	0	none	
+minecraft:eroded_badlands	2	0	none	cave,cave_extra_underground,canyon
+minecraft:flower_forest	0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:forest	0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:frozen_ocean	0	1	frozen	cave,cave_extra_underground,canyon
+minecraft:frozen_peaks	-0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:frozen_river	0	1	none	cave,cave_extra_underground,canyon
+minecraft:grove	-0.2	1	none	cave,cave_extra_underground,canyon
+minecraft:ice_spikes	0	1	none	cave,cave_extra_underground,canyon
+minecraft:jagged_peaks	-0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:jungle	0.95	1	none	cave,cave_extra_underground,canyon
+minecraft:lukewarm_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:lush_caves	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:mangrove_swamp	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:meadow	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:mushroom_fields	0.9	1	none	cave,cave_extra_underground,canyon
+minecraft:nether_wastes	2	0	none	nether_cave
+minecraft:ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:old_growth_birch_forest	0.6	1	none	cave,cave_extra_underground,canyon
+minecraft:old_growth_pine_taiga	0.3	1	none	cave,cave_extra_underground,canyon
+minecraft:old_growth_spruce_taiga	0.25	1	none	cave,cave_extra_underground,canyon
+minecraft:pale_garden	0.7	1	none	cave,cave_extra_underground,canyon
+minecraft:plains	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:river	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:savanna	2	0	none	cave,cave_extra_underground,canyon
+minecraft:savanna_plateau	2	0	none	cave,cave_extra_underground,canyon
+minecraft:small_end_islands	0.5	0	none	
+minecraft:snowy_beach	0.05	1	none	cave,cave_extra_underground,canyon
+minecraft:snowy_plains	0	1	none	cave,cave_extra_underground,canyon
+minecraft:snowy_slopes	-0.3	1	none	cave,cave_extra_underground,canyon
+minecraft:snowy_taiga	-0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:soul_sand_valley	2	0	none	nether_cave
+minecraft:sparse_jungle	0.95	1	none	cave,cave_extra_underground,canyon
+minecraft:stony_peaks	1	1	none	cave,cave_extra_underground,canyon
+minecraft:stony_shore	0.2	1	none	cave,cave_extra_underground,canyon
+minecraft:sunflower_plains	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:swamp	0.8	1	none	cave,cave_extra_underground,canyon
+minecraft:taiga	0.25	1	none	cave,cave_extra_underground,canyon
+minecraft:the_end	0.5	0	none	
+minecraft:the_void	0.5	0	none	
+minecraft:warm_ocean	0.5	1	none	cave,cave_extra_underground,canyon
+minecraft:warped_forest	2	0	none	nether_cave
+minecraft:windswept_forest	0.2	1	none	cave,cave_extra_underground,canyon
+minecraft:windswept_gravelly_hills	0.2	1	none	cave,cave_extra_underground,canyon
+minecraft:windswept_hills	0.2	1	none	cave,cave_extra_underground,canyon
+minecraft:windswept_savanna	2	0	none	cave,cave_extra_underground,canyon
+minecraft:wooded_badlands	2	0	none	cave,cave_extra_underground,canyon

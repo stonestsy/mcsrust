@@ -79,6 +79,20 @@ pub fn item_to_nbt(stack: &ItemStack, slot: Option<u8>) -> Option<Tag> {
     if stack.potion_kind != 0 {
         fields.push(("potion_kind".to_string(), Tag::Int(i32::from(stack.potion_kind))));
     }
+    if !stack.lore.is_empty() {
+        let lines = stack
+            .lore
+            .iter()
+            .map(|line| Tag::String(line.clone()))
+            .collect();
+        fields.push(("lore".to_string(), Tag::List(lines)));
+    }
+    if let Some(color) = stack.dyed_color {
+        fields.push(("dyed_color".to_string(), Tag::Int(color)));
+    }
+    if stack.unbreakable {
+        fields.push(("unbreakable".to_string(), Tag::Byte(1)));
+    }
     Some(Tag::Compound(fields))
 }
 
@@ -122,6 +136,15 @@ pub fn item_from_nbt(tag: &Tag) -> Option<(Option<u8>, ItemStack)> {
     }
     stack.potion_color = int_tag(tag.get("potion_color"));
     stack.potion_kind = int_tag(tag.get("potion_kind")).unwrap_or(0).clamp(0, u16::MAX as i32) as u16;
+    if let Some(Tag::List(lines)) = tag.get("lore") {
+        for line in lines {
+            if let Some(text) = line.as_str() {
+                stack.lore.push(text.to_string());
+            }
+        }
+    }
+    stack.dyed_color = int_tag(tag.get("dyed_color")).map(|c| c & 0x00ff_ffff);
+    stack.unbreakable = int_tag(tag.get("unbreakable")).is_some_and(|v| v != 0);
     Some((slot, stack))
 }
 
@@ -948,6 +971,1105 @@ mod tests {
             "skeleton arrow should damage the player, health={}",
             p.health
         );
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispensers_and_droppers_trigger_from_redstone_and_containers() {
+        let (server, dir, uuid) = test_server("dispenser");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        let arrow = data::item_id("arrow").unwrap();
+        let stick = data::item_id("stick").unwrap();
+        let stone = data::item_id("stone").unwrap();
+        let dispenser_pos = BlockPos::new(4, -60, 4);
+        let dispenser_state = data::state_by_property_pairs(
+            "dispenser",
+            &[("facing", "east"), ("triggered", "false")],
+        )
+        .unwrap();
+        game.set_block_and_broadcast(ow, dispenser_pos, dispenser_state, None);
+        let mut state = crate::dispenser::DispenserState::default();
+        state.slots[0] = ItemStack::new(arrow, 2);
+        state.slots[1] = ItemStack::new(stick, 1);
+        game.store_dispenser(ow, dispenser_pos, &state);
+        assert!(game.world.block_entity(ow, dispenser_pos.x, dispenser_pos.y, dispenser_pos.z).is_some());
+
+        // 9-slot window: shift-click from player inventory moves items into the container.
+        game.players.get_mut(&uuid).unwrap().inventory[9] =
+            ItemStack::new(data::item_id("redstone").unwrap(), 3);
+        game.open_dispenser(&uuid, ow, dispenser_pos);
+        let (wid, sid) = {
+            let w = game
+                .players
+                .get(&uuid)
+                .unwrap()
+                .open_window
+                .as_ref()
+                .unwrap();
+            assert_eq!(w.kind, crate::containers::WindowKind::Dispenser);
+            assert_eq!(w.slots.len(), 9);
+            (w.window_id, w.state_id)
+        };
+        // Window slot 9 is player inventory index 9.
+        game.handle_window_click(&uuid, &click(wid, sid, 9, 1));
+        assert_eq!(
+            data::item_name(
+                game.dispensers
+                    .get(&(ow, dispenser_pos))
+                    .unwrap()
+                    .slots
+                    .iter()
+                    .find(|s| !s.is_empty() && s.item_id != arrow && s.item_id != stick)
+                    .map(|s| s.item_id)
+                    .unwrap_or(0)
+            ),
+            Some("redstone"),
+            "shift-clicked item should be stored in the dispenser"
+        );
+
+        // Powering the dispenser triggers it on the rising edge: an arrow is fired east.
+        let power_pos = dispenser_pos.offset(-1, 0, 0);
+        let red_block = data::default_state("redstone_block").unwrap();
+        game.set_block_and_broadcast(ow, power_pos, red_block, None);
+        assert_eq!(
+            data::state_property(
+                game.world.get_block(ow, dispenser_pos.x, dispenser_pos.y, dispenser_pos.z),
+                "triggered"
+            ),
+            Some("true")
+        );
+        assert_eq!(game.projectiles.len(), 1, "dispenser should shoot an arrow");
+        assert_eq!(
+            game.dispensers.get(&(ow, dispenser_pos)).unwrap().slots[0].count,
+            1
+        );
+        game.projectiles.clear();
+        game.set_block_and_broadcast(ow, power_pos, 0, None);
+        game.set_block_and_broadcast(ow, power_pos, red_block, None);
+        assert_eq!(game.projectiles.len(), 1, "second arrow should fire");
+        game.projectiles.clear();
+        game.set_block_and_broadcast(ow, power_pos, 0, None);
+        game.set_block_and_broadcast(ow, power_pos, red_block, None);
+        assert!(
+            game.dropped_items
+                .values()
+                .any(|i| i.stack.item_id == stick && i.stack.count == 1),
+            "dispenser should eject non-projectile items as dropped entities"
+        );
+        game.set_block_and_broadcast(ow, power_pos, 0, None);
+
+        // Dropper pushes one item into the container it faces.
+        let dropper_pos = BlockPos::new(9, -60, 4);
+        let dropper_state = data::state_by_property_pairs(
+            "dropper",
+            &[("facing", "east"), ("triggered", "false")],
+        )
+        .unwrap();
+        game.set_block_and_broadcast(ow, dropper_pos, dropper_state, None);
+        let chest_pos = dropper_pos.offset(1, 0, 0);
+        game.set_block_and_broadcast(ow, chest_pos, data::default_state("chest").unwrap(), None);
+        let mut dropper = crate::dispenser::DispenserState::default();
+        dropper.slots[0] = ItemStack::new(stone, 5);
+        game.store_dispenser(ow, dropper_pos, &dropper);
+        let dropper_power = dropper_pos.offset(-1, 0, 0);
+        game.set_block_and_broadcast(ow, dropper_power, red_block, None);
+        let chest = game.load_chest_slots(ow, chest_pos);
+        assert_eq!(chest[0].item_id, stone);
+        assert_eq!(chest[0].count, 1, "dropper should push one item into the chest");
+        assert_eq!(
+            game.dispensers.get(&(ow, dropper_pos)).unwrap().slots[0].count,
+            4
+        );
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blast_furnace_and_smoker_filter_recipes_and_cook_faster() {
+        let (server, dir, uuid) = test_server("furnace_kinds");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        let _ = uuid;
+        let raw_iron = data::item_id("raw_iron").unwrap();
+        let iron_ingot = data::item_id("iron_ingot").unwrap();
+        let beef = data::item_id("beef").unwrap();
+        let cooked_beef = data::item_id("cooked_beef").unwrap();
+        let coal = data::item_id("coal").unwrap();
+
+        // Blast furnace: raw iron -> iron ingot in 100 ticks.
+        let blast = BlockPos::new(5, -60, 5);
+        game.set_block_and_broadcast(ow, blast, data::default_state("blast_furnace").unwrap(), None);
+        let mut state = game.ensure_furnace(ow, blast);
+        state.slots[0] = ItemStack::new(raw_iron, 1);
+        state.slots[1] = ItemStack::new(coal, 1);
+        game.store_furnace(ow, blast, &state);
+        for _ in 0..100 {
+            game.tick += 1;
+            game.tick_furnaces();
+        }
+        let st = game.furnaces.get(&(ow, blast)).cloned().unwrap();
+        assert_eq!(st.slots[2].item_id, iron_ingot);
+        assert_eq!(st.slots[2].count, 1);
+        assert_eq!(st.cook_total, 100);
+
+        // Blast furnace refuses food.
+        let mut state = st.clone();
+        state.slots[0] = ItemStack::new(beef, 1);
+        state.slots[1] = ItemStack::new(coal, 1);
+        state.slots[2] = ItemStack::EMPTY;
+        state.burn_time = 0;
+        state.cook_time = 0;
+        game.store_furnace(ow, blast, &state);
+        for _ in 0..150 {
+            game.tick += 1;
+            game.tick_furnaces();
+        }
+        let st = game.furnaces.get(&(ow, blast)).cloned().unwrap();
+        assert!(st.slots[2].is_empty(), "blast furnace should not cook food");
+
+        // Smoker cooks beef in 100 ticks.
+        let smoker = BlockPos::new(7, -60, 5);
+        game.set_block_and_broadcast(ow, smoker, data::default_state("smoker").unwrap(), None);
+        let mut state = game.ensure_furnace(ow, smoker);
+        state.slots[0] = ItemStack::new(beef, 1);
+        state.slots[1] = ItemStack::new(coal, 1);
+        game.store_furnace(ow, smoker, &state);
+        for _ in 0..100 {
+            game.tick += 1;
+            game.tick_furnaces();
+        }
+        let st = game.furnaces.get(&(ow, smoker)).cloned().unwrap();
+        assert_eq!(st.slots[2].item_id, cooked_beef);
+        assert_eq!(st.slots[2].count, 1);
+        assert_eq!(st.cook_total, 100);
+
+        // Smoker refuses ore.
+        let mut state = st.clone();
+        state.slots[0] = ItemStack::new(raw_iron, 1);
+        state.slots[1] = ItemStack::new(coal, 1);
+        state.slots[2] = ItemStack::EMPTY;
+        state.burn_time = 0;
+        state.cook_time = 0;
+        game.store_furnace(ow, smoker, &state);
+        for _ in 0..150 {
+            game.tick += 1;
+            game.tick_furnaces();
+        }
+        let st = game.furnaces.get(&(ow, smoker)).cloned().unwrap();
+        assert!(st.slots[2].is_empty(), "smoker should not smelt ore");
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hopper_sucks_dropped_items_above() {
+        let (server, dir, uuid) = test_server("hopper-suck");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 100.5;
+            p.y = -60.0;
+            p.z = 100.5;
+        }
+        let pos = BlockPos::new(12, -60, 12);
+        game.set_block_and_broadcast(ow, pos, data::default_state("hopper").unwrap(), None);
+        game.ensure_hopper(ow, pos);
+        let stone = data::item_id("stone").unwrap();
+        game.spawn_item_entity(
+            ow,
+            12.5,
+            -58.5,
+            12.5,
+            ItemStack::new(stone, 3),
+            0.0,
+            0.0,
+            0.0,
+            100,
+        );
+        game.tick += 1;
+        game.tick_hoppers();
+        let state = game.ensure_hopper(ow, pos);
+        assert_eq!(state.slots[0].item_id, stone);
+        assert_eq!(state.slots[0].count, 1, "hopper should suck one item from above");
+        assert!(game.dropped_items.values().any(|i| i.stack.count == 2));
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signs_persist_text_and_frames_hold_items() {
+        let (server, dir, uuid) = test_server("signs-frames");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+        }
+        // Sign: place block, receive update_sign, verify NBT round trip.
+        let sign_pos = BlockPos::new(2, -60, 0);
+        game.set_block_and_broadcast(ow, sign_pos, data::default_state("oak_sign").unwrap(), None);
+        game.ensure_sign(ow, sign_pos);
+        game.handle_update_sign(
+            &uuid,
+            &mcs_protocol::packet::play::sb::UpdateSign {
+                location: sign_pos,
+                is_front: true,
+                lines: [
+                    "Hello \"world\"".into(),
+                    "line2".into(),
+                    String::new(),
+                    "end\\".into(),
+                ],
+            },
+        );
+        let stored = game.ensure_sign(ow, sign_pos);
+        assert_eq!(stored.front[0], "Hello \"world\"");
+        assert_eq!(stored.front[1], "line2");
+        assert_eq!(stored.front[3], "end\\");
+        assert!(game.world.block_entity(ow, sign_pos.x, sign_pos.y, sign_pos.z).is_some());
+        game.handle_update_sign(
+            &uuid,
+            &mcs_protocol::packet::play::sb::UpdateSign {
+                location: sign_pos,
+                is_front: false,
+                lines: ["Back".into(), String::new(), String::new(), String::new()],
+            },
+        );
+        assert_eq!(game.ensure_sign(ow, sign_pos).back[0], "Back");
+
+        // Item frame: place on top of a block, insert item, rotate, break drops.
+        let clicked = BlockPos::new(3, -61, 0);
+        assert!(game.place_item_frame(ow, clicked, 1, false));
+        let frame_id = game.item_frames.keys().copied().next().unwrap();
+        let frame = game.item_frames.get(&frame_id).cloned().unwrap();
+        assert_eq!(frame.block_pos, clicked);
+        assert_eq!(frame.facing, 1);
+        let stick = data::item_id("stick").unwrap();
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.held_slot = 0;
+            p.inventory[36] = ItemStack::new(stick, 2);
+        }
+        let use_entity = mcs_protocol::packet::play::sb::UseEntity {
+            target: frame_id,
+            hand: 0,
+            sneaking: false,
+        };
+        game.handle_use_entity(&uuid, &use_entity);
+        let frame = game.item_frames.get(&frame_id).cloned().unwrap();
+        assert_eq!(frame.item.item_id, stick);
+        assert_eq!(frame.item.count, 1);
+        assert_eq!(game.players.get(&uuid).unwrap().inventory[36].count, 1);
+        // Empty hand rotates the held item.
+        game.players.get_mut(&uuid).unwrap().inventory[36] = ItemStack::EMPTY;
+        game.handle_use_entity(&uuid, &use_entity);
+        assert_eq!(game.item_frames.get(&frame_id).unwrap().rotation, 1);
+        // Breaking the support block drops and removes the frame.
+        game.break_item_frames_on_block(ow, clicked);
+        assert!(game.item_frames.is_empty());
+        assert!(game.dropped_items.values().any(|i| i.stack.item_id == stick));
+        assert!(game
+            .dropped_items
+            .values()
+            .any(|i| data::item_name(i.stack.item_id) == Some("item_frame")));
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_mobs_spawn_and_knockback_applies() {
+        let (server, dir, uuid) = test_server("new-mobs");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+        }
+        for kind in [
+            crate::mobs::MobKind::Spider,
+            crate::mobs::MobKind::Enderman,
+            crate::mobs::MobKind::Slime,
+            crate::mobs::MobKind::IronGolem,
+        ] {
+            let id = game.spawn_mob(kind, ow, 8.5, -60.0, 8.5);
+            let mob = game.mobs.get(&id).unwrap();
+            assert!(mob.kind.entity_type() > 0);
+            assert_eq!(mob.health, kind.max_health());
+        }
+        let cow = game.spawn_mob(crate::mobs::MobKind::Cow, ow, 8.5, -60.0, 0.5);
+        let x_before = game.mobs.get(&cow).unwrap().x;
+        game.knockback_mob(cow, 1.0, 0.0, 0.5);
+        assert_eq!(game.mobs.get(&cow).unwrap().vx, 0.5);
+        game.tick += 1;
+        game.tick_mobs();
+        let mob = game.mobs.get(&cow).unwrap();
+        assert!(mob.x > x_before + 0.3, "knockback should move the mob, x={}", mob.x);
+        assert!(
+            mob.vx < 0.5 && mob.vx > 0.0,
+            "knockback velocity should decay, vx={}",
+            mob.vx
+        );
+        for _ in 0..60 {
+            game.tick += 1;
+            game.tick_mobs();
+        }
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vehicles_place_mount_storage_and_break() {
+        let (server, dir, uuid) = test_server("vehicles");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.held_slot = 0;
+            p.inventory[36] = ItemStack::new(data::item_id("chest_minecart").unwrap(), 2);
+        }
+        let rail_pos = BlockPos::new(2, -60, 2);
+        game.set_block_and_broadcast(ow, rail_pos, data::default_state("rail").unwrap(), None);
+        let stone = data::item_id("stone").unwrap();
+        assert!(game.handle_vehicle_item_on(&uuid, ow, rail_pos, 1));
+        let vehicle_id = *game.vehicles.keys().next().unwrap();
+        let vehicle = game.vehicles.get(&vehicle_id).cloned().unwrap();
+        assert!(matches!(
+            vehicle.kind,
+            crate::vehicles::VehicleKind::ChestMinecart
+        ));
+        assert_eq!(
+            game.players.get(&uuid).unwrap().inventory[36].count,
+            1,
+            "minecart item consumed"
+        );
+        // Open the storage window and shift-click stone from the inventory into the cart.
+        game.players.get_mut(&uuid).unwrap().inventory[10] = ItemStack::new(stone, 5);
+        let open = mcs_protocol::packet::play::sb::UseEntity {
+            target: vehicle_id,
+            hand: 0,
+            sneaking: false,
+        };
+        game.handle_use_entity(&uuid, &open);
+        let (window_id, state_id) = {
+            let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+            assert_eq!(w.kind, crate::containers::WindowKind::Chest);
+            assert_eq!(w.vehicle, Some(vehicle_id));
+            (w.window_id, w.state_id)
+        };
+        // inventory[10] maps to window slot 27 + (10 - 9) = 28.
+        game.handle_window_click(&uuid, &click(window_id, state_id, 28, 1));
+        let vehicle = game.vehicles.get(&vehicle_id).unwrap().clone();
+        assert_eq!(vehicle.slots[0].item_id, stone);
+        assert_eq!(vehicle.slots[0].count, 5);
+        game.handle_container_close(&uuid, window_id);
+        // Sneak + right click mounts; vehicle_move drives the vehicle; sneak dismounts.
+        let sneak_use = mcs_protocol::packet::play::sb::UseEntity {
+            target: vehicle_id,
+            hand: 0,
+            sneaking: true,
+        };
+        game.handle_use_entity(&uuid, &sneak_use);
+        assert_eq!(game.vehicles.get(&vehicle_id).unwrap().passenger, Some(uuid));
+        game.handle_vehicle_move(
+            &uuid,
+            &mcs_protocol::packet::play::sb::VehicleMove {
+                x: 3.5,
+                y: -59.88,
+                z: 2.5,
+                yaw: 10.0,
+                pitch: 0.0,
+                on_ground: true,
+            },
+        );
+        game.tick += 1;
+        game.tick_vehicles();
+        assert!((game.vehicles.get(&vehicle_id).unwrap().x - 3.5).abs() < 1e-6);
+        assert_eq!(game.players.get(&uuid).unwrap().x, 3.5);
+        assert!(game.dismount_vehicle(&uuid));
+        assert!(game.vehicles.get(&vehicle_id).unwrap().passenger.is_none());
+        // Breaking drops the cart and its stored items.
+        game.break_vehicle(vehicle_id);
+        assert!(game.vehicles.is_empty());
+        assert!(game
+            .dropped_items
+            .values()
+            .any(|i| data::item_name(i.stack.item_id) == Some("chest_minecart")));
+        assert!(game
+            .dropped_items
+            .values()
+            .any(|i| i.stack.item_id == stone && i.stack.count == 5));
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hopper_minecart_sucks_items_and_pushes_to_chest() {
+        let (server, dir, uuid) = test_server("hopper-minecart");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(8, 8));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.held_slot = 0;
+            p.inventory[36] = ItemStack::new(data::item_id("hopper_minecart").unwrap(), 1);
+        }
+        let chest_pos = BlockPos::new(8, -61, 8);
+        game.set_block_and_broadcast(ow, chest_pos, data::default_state("chest").unwrap(), None);
+        // Use the hopper minecart on the chest's top face: the cart sits in the air above it.
+        assert!(game.handle_vehicle_item_on(&uuid, ow, chest_pos, 1));
+        let vehicle_id = *game.vehicles.keys().next().unwrap();
+        let stone = data::item_id("stone").unwrap();
+        game.spawn_item_entity(
+            ow,
+            8.5,
+            -59.0,
+            8.5,
+            ItemStack::new(stone, 3),
+            0.0,
+            0.0,
+            0.0,
+            100,
+        );
+        game.tick += 1;
+        game.tick_vehicles();
+        let vehicle = game.vehicles.get(&vehicle_id).unwrap().clone();
+        assert_eq!(vehicle.slots[0].item_id, stone);
+        assert_eq!(
+            vehicle.slots[0].count, 2,
+            "the hopper minecart sucked the whole stack and pushed one item down"
+        );
+        assert!(game.dropped_items.is_empty());
+        let chest = game.load_chest_slots(ow, chest_pos);
+        assert_eq!(chest[0].item_id, stone);
+        assert_eq!(chest[0].count, 1);
+        for _ in 0..9 {
+            game.tick += 1;
+            game.tick_vehicles();
+        }
+        let vehicle = game.vehicles.get(&vehicle_id).unwrap().clone();
+        assert_eq!(vehicle.slots[0].count, 1, "another item pushed into the chest");
+        let chest = game.load_chest_slots(ow, chest_pos);
+        assert_eq!(chest[0].count, 2);
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merchant_trades_consume_inputs_and_award_xp() {
+        let (server, dir, uuid) = test_server("merchant");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+        }
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.inventory[12] = ItemStack::new(data::item_id("wheat").unwrap(), 20);
+            p.inventory[13] = ItemStack::new(data::item_id("emerald").unwrap(), 2);
+        }
+        let villager = game.spawn_mob(crate::mobs::MobKind::Villager, ow, 2.5, -60.0, 0.5);
+        let use_entity = mcs_protocol::packet::play::sb::UseEntity {
+            target: villager,
+            hand: 0,
+            sneaking: false,
+        };
+        game.handle_use_entity(&uuid, &use_entity);
+        let (window_id, state_id) = {
+            let w = game
+                .players
+                .get(&uuid)
+                .unwrap()
+                .open_window
+                .clone()
+                .expect("merchant window");
+            assert_eq!(w.kind, crate::containers::WindowKind::Merchant);
+            assert_eq!(w.slots[0].item_id, data::item_id("wheat").unwrap());
+            assert_eq!(w.slots[0].count, 20);
+            assert_eq!(w.slots[2].item_id, data::item_id("emerald").unwrap());
+            (w.window_id, w.state_id)
+        };
+        game.handle_window_click(&uuid, &click(window_id, state_id, 2, 0));
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(p.cursor.item_id, data::item_id("emerald").unwrap());
+            assert_eq!(p.cursor.count, 1);
+            assert!(p.experience_total > 0);
+            assert!(p.inventory[12].is_empty(), "20 wheat consumed from the inventory");
+            assert_eq!(p.inventory[13].count, 2, "emeralds untouched by the wheat trade");
+        }
+        // Select the 1 emerald -> 6 bread trade and shift-click the result.
+        game.players.get_mut(&uuid).unwrap().cursor = ItemStack::EMPTY;
+        game.handle_select_trade(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SelectTrade { slot: 1 },
+        );
+        let (window_id, state_id) = {
+            let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+            assert_eq!(w.slots[0].item_id, data::item_id("emerald").unwrap());
+            assert_eq!(w.slots[2].item_id, data::item_id("bread").unwrap());
+            (w.window_id, w.state_id)
+        };
+        game.handle_window_click(&uuid, &click(window_id, state_id, 2, 1));
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert!(p
+                .inventory
+                .iter()
+                .any(|s| data::item_name(s.item_id) == Some("bread") && s.count == 6));
+            assert_eq!(p.inventory[13].count, 1, "one emerald consumed from the inventory");
+            assert!(p.cursor.is_empty());
+        }
+        // Ghost preview slots are never returned as items when the window closes.
+        game.handle_container_close(&uuid, window_id);
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(p.inventory[13].count, 1);
+            assert_eq!(
+                p.inventory
+                    .iter()
+                    .filter(|s| data::item_name(s.item_id) == Some("emerald"))
+                    .map(|s| s.count)
+                    .sum::<i32>(),
+                1
+            );
+        }
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workstations_stonecutter_smithing_grindstone_and_beacon() {
+        let (server, dir, uuid) = test_server("workstations");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.held_slot = 0;
+        }
+        let pos = BlockPos::new(3, -60, 3);
+        // Stonecutter: stone -> 2 stone slabs.
+        game.open_stonecutter(&uuid, ow, pos);
+        game.players.get_mut(&uuid).unwrap().inventory[9] =
+            ItemStack::new(data::item_id("stone").unwrap(), 2);
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        // inventory[9] maps to window slot 2 + (9 - 9) = 2.
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 2, 1));
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        assert_eq!(data::item_name(w.slots[0].item_id), Some("stone"));
+        assert_eq!(data::item_name(w.slots[1].item_id), Some("stone_slab"));
+        assert_eq!(w.slots[1].count, 2);
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 1, 0));
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(data::item_name(p.cursor.item_id), Some("stone_slab"));
+            assert_eq!(p.cursor.count, 2);
+            assert_eq!(p.open_window.as_ref().unwrap().slots[0].count, 1);
+        }
+        game.players.get_mut(&uuid).unwrap().cursor = ItemStack::EMPTY;
+        let wid = game.players.get(&uuid).unwrap().open_window.as_ref().unwrap().window_id;
+        game.handle_container_close(&uuid, wid);
+
+        // Smithing: template + diamond sword + netherite ingot -> netherite sword.
+        game.open_smithing(&uuid, ow, pos);
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.inventory[9] = ItemStack::new(
+                data::item_id("netherite_upgrade_smithing_template").unwrap(),
+                1,
+            );
+            p.inventory[10] = ItemStack::new(data::item_id("diamond_sword").unwrap(), 1);
+            p.inventory[11] = ItemStack::new(data::item_id("netherite_ingot").unwrap(), 1);
+        }
+        // Window slots: container 4; inventory[9..12] -> 4, 5, 6.
+        for slot in [4i16, 5, 6] {
+            let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+            game.handle_window_click(&uuid, &click(w.window_id, w.state_id, slot, 1));
+        }
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        assert_eq!(data::item_name(w.slots[3].item_id), Some("netherite_sword"));
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 3, 0));
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(data::item_name(p.cursor.item_id), Some("netherite_sword"));
+            let w = p.open_window.as_ref().unwrap();
+            assert!(w.slots[1].is_empty() && w.slots[2].is_empty());
+            assert!(!w.slots[0].is_empty(), "the template is reusable");
+        }
+        game.players.get_mut(&uuid).unwrap().cursor = ItemStack::EMPTY;
+        let wid = game.players.get(&uuid).unwrap().open_window.as_ref().unwrap().window_id;
+        game.handle_container_close(&uuid, wid);
+
+        // Grindstone: removes enchantments.
+        game.open_grindstone(&uuid, ow, pos);
+        game.players.get_mut(&uuid).unwrap().inventory[9] =
+            ItemStack::new(data::item_id("diamond_sword").unwrap(), 1).with_enchantment(33, 3);
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 3, 1));
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        assert_eq!(w.slots[0].item_id, data::item_id("diamond_sword").unwrap());
+        assert_eq!(w.slots[2].item_id, data::item_id("diamond_sword").unwrap());
+        assert!(w.slots[2].enchantments.is_empty());
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 2, 0));
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert!(p.cursor.enchantments.is_empty());
+            assert!(p.open_window.as_ref().unwrap().slots[0].is_empty());
+        }
+        game.players.get_mut(&uuid).unwrap().cursor = ItemStack::EMPTY;
+        let wid = game.players.get(&uuid).unwrap().open_window.as_ref().unwrap().window_id;
+        game.handle_container_close(&uuid, wid);
+
+        // Beacon: build a 3×3 pyramid layer, then confirm the primary effect.
+        let iron_block = data::default_state("iron_block").unwrap();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                game.set_block_and_broadcast(
+                    ow,
+                    BlockPos::new(4 + dx, -61, 4 + dz),
+                    iron_block,
+                    None,
+                );
+            }
+        }
+        game.set_block_and_broadcast(
+            ow,
+            BlockPos::new(4, -60, 4),
+            data::default_state("beacon").unwrap(),
+            None,
+        );
+        game.open_beacon(&uuid, ow, BlockPos::new(4, -60, 4));
+        game.players.get_mut(&uuid).unwrap().inventory[9] =
+            ItemStack::new(data::item_id("emerald").unwrap(), 2);
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 1, 1));
+        assert_eq!(
+            game.players.get(&uuid).unwrap().open_window.as_ref().unwrap().slots[0].count,
+            2
+        );
+        game.handle_set_beacon_effect(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SetBeaconEffect {
+                primary_effect: Some(i32::from(crate::effects::SPEED)),
+                secondary_effect: None,
+            },
+        );
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(crate::effects::has_effect(p, crate::effects::SPEED), Some(0));
+            assert_eq!(
+                p.open_window.as_ref().unwrap().slots[0].count,
+                1,
+                "one payment item consumed"
+            );
+        }
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn respawn_resets_the_client_terrain_loader() {
+        let dir = std::env::temp_dir().join(format!("mcsrust-be-respawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = Config::default();
+        config.world = dir.join("world").to_string_lossy().to_string();
+        config.save_interval = 0;
+        config.level_type = "flat".to_string();
+        let server = Server::new(config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(512);
+        let uuid = crate::auth::offline_uuid("Respawner");
+        let mut game = server.game.lock().unwrap();
+        game.add_player(
+            &server,
+            NewPlayer {
+                uuid,
+                name: "Respawner".into(),
+                tx,
+                cancel: CancelToken::new(),
+                settings: ClientSettings::default(),
+            },
+        )
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+        // Pretend some entities were already tracked before dying.
+        game.players.get_mut(&uuid).unwrap().known_entities.insert(4242);
+        assert!(game.kill_player(&uuid));
+        while rx.try_recv().is_ok() {}
+        game.handle_respawn(&uuid);
+        let mut saw_respawn = false;
+        let mut saw_chunks_load_start = false;
+        while let Ok(packet) = rx.try_recv() {
+            if packet.id == mcs_protocol::packet::play::cb::RESPAWN {
+                saw_respawn = true;
+            }
+            if packet.id == mcs_protocol::packet::play::cb::GAME_EVENT {
+                let mut r = packet.reader();
+                let reason = r.read_u8().unwrap();
+                let _value = r.read_f32().unwrap();
+                if reason == 13 {
+                    saw_chunks_load_start = true;
+                }
+            }
+        }
+        assert!(saw_respawn, "respawn packet sent");
+        assert!(
+            saw_chunks_load_start,
+            "GameEvent 13 must follow respawn so the client leaves the loading screen"
+        );
+        let player = game.players.get(&uuid).unwrap();
+        assert!(!player.dead);
+        assert!(player.sent_chunks.is_empty(), "chunks are streamed again after respawn");
+        assert!(
+            player.known_entities.is_empty(),
+            "tracked entities must be re-sent after the client rebuilds its level"
+        );
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beacon_pyramid_levels_secondary_effects_and_refresh() {
+        let (server, dir, uuid) = test_server("beacon-pyramid");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.health = 20.0;
+        }
+        let pos = BlockPos::new(2, -60, 2);
+        let layers = [
+            ("iron_block", 1),
+            ("gold_block", 2),
+            ("diamond_block", 3),
+            ("emerald_block", 4),
+        ];
+        for (name, r) in layers {
+            let block = data::default_state(name).unwrap();
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    game.set_block_and_broadcast(
+                        ow,
+                        BlockPos::new(pos.x + dx, pos.y - r, pos.z + dz),
+                        block,
+                        None,
+                    );
+                }
+            }
+        }
+        game.set_block_and_broadcast(ow, pos, data::default_state("beacon").unwrap(), None);
+        assert_eq!(crate::workstations::beacon_level(&mut game.world, ow, pos), 4);
+        // Removing a block from the second layer caps the pyramid at level 1.
+        game.set_block_and_broadcast(ow, BlockPos::new(pos.x + 2, pos.y - 2, pos.z), 0, None);
+        assert_eq!(crate::workstations::beacon_level(&mut game.world, ow, pos), 1);
+        game.set_block_and_broadcast(
+            ow,
+            BlockPos::new(pos.x + 2, pos.y - 2, pos.z),
+            data::default_state("gold_block").unwrap(),
+            None,
+        );
+        assert_eq!(crate::workstations::beacon_level(&mut game.world, ow, pos), 4);
+
+        // Open the beacon window with payment and select a primary + secondary effect.
+        game.open_beacon(&uuid, ow, pos);
+        game.players.get_mut(&uuid).unwrap().inventory[9] =
+            ItemStack::new(data::item_id("emerald").unwrap(), 3);
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 1, 1));
+        game.handle_set_beacon_effect(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SetBeaconEffect {
+                primary_effect: Some(i32::from(crate::effects::HASTE)),
+                secondary_effect: Some(i32::from(crate::effects::SPEED)),
+            },
+        );
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(
+                crate::effects::has_effect(p, crate::effects::HASTE),
+                Some(1),
+                "a level 4 pyramid upgrades the primary effect to level II"
+            );
+            assert_eq!(
+                crate::effects::has_effect(p, crate::effects::SPEED),
+                Some(0),
+                "level 4 enables the secondary effect"
+            );
+            assert_eq!(
+                p.open_window.as_ref().unwrap().slots[0].count,
+                2,
+                "one payment item consumed"
+            );
+        }
+        assert!(game.beacons.contains_key(&(ow, pos)));
+
+        // With the pyramid reduced to level 1 a secondary effect is rejected.
+        game.set_block_and_broadcast(ow, BlockPos::new(pos.x + 2, pos.y - 2, pos.z), 0, None);
+        game.handle_set_beacon_effect(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SetBeaconEffect {
+                primary_effect: Some(i32::from(crate::effects::STRENGTH)),
+                secondary_effect: Some(i32::from(crate::effects::RESISTANCE)),
+            },
+        );
+        assert_eq!(
+            game.players.get(&uuid).unwrap().open_window.as_ref().unwrap().slots[0].count,
+            2,
+            "invalid secondary selection must not consume payment"
+        );
+        game.handle_set_beacon_effect(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SetBeaconEffect {
+                primary_effect: Some(i32::from(crate::effects::STRENGTH)),
+                secondary_effect: None,
+            },
+        );
+        {
+            let p = game.players.get(&uuid).unwrap();
+            assert_eq!(crate::effects::has_effect(p, crate::effects::STRENGTH), Some(0));
+            assert_eq!(p.open_window.as_ref().unwrap().slots[0].count, 1);
+        }
+
+        // Breaking the beacon removes it from the active beacon tick list.
+        game.set_block_and_broadcast(ow, pos, 0, None);
+        game.tick = 20;
+        game.tick_beacons();
+        assert!(game.beacons.is_empty(), "a broken beacon stops granting effects");
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lectern_stores_syncs_and_drops_books() {
+        let (server, dir, uuid) = test_server("lectern");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.held_slot = 0;
+        }
+        let pos = BlockPos::new(3, -60, 0);
+        let lectern_state = data::state_by_property_pairs(
+            "lectern",
+            &[("facing", "north"), ("has_book", "false"), ("powered", "false")],
+        )
+        .or_else(|| data::default_state("lectern"))
+        .unwrap();
+        game.set_block_and_broadcast(ow, pos, lectern_state, None);
+        let book_id = data::item_id("book").unwrap();
+        let held = ItemStack::new(book_id, 1);
+        game.players.get_mut(&uuid).unwrap().inventory[36] = held.clone();
+        // Using a book on the empty lectern places it and consumes the held item.
+        crate::workstations::use_lectern(&mut game, &uuid, ow, pos, &held, 0);
+        assert!(game.players.get(&uuid).unwrap().inventory[36].is_empty());
+        assert_eq!(
+            game.ensure_lectern_book(ow, pos).map(|b| b.item_id),
+            Some(book_id)
+        );
+        assert_eq!(
+            data::state_property(game.world.get_block(ow, pos.x, pos.y, pos.z), "has_book"),
+            Some("true")
+        );
+        // Using the lectern with an empty hand opens the window with the stored book.
+        crate::workstations::use_lectern(&mut game, &uuid, ow, pos, &ItemStack::EMPTY, 0);
+        let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+        assert_eq!(w.kind, crate::containers::WindowKind::Lectern);
+        assert_eq!(w.slots[0].item_id, book_id);
+        // Taking the book out clears the lectern; closing returns it via the cursor.
+        game.handle_window_click(&uuid, &click(w.window_id, w.state_id, 0, 0));
+        assert_eq!(game.ensure_lectern_book(ow, pos), None);
+        assert_eq!(
+            data::state_property(game.world.get_block(ow, pos.x, pos.y, pos.z), "has_book"),
+            Some("false")
+        );
+        game.handle_container_close(&uuid, w.window_id);
+        assert!(game.players.get(&uuid).unwrap().inventory.iter().any(|s| s.item_id == book_id));
+        // Placing a book again and breaking the lectern drops it as an item entity.
+        crate::workstations::use_lectern(&mut game, &uuid, ow, pos, &held, 0);
+        assert!(game.ensure_lectern_book(ow, pos).is_some());
+        game.drop_lectern_contents(ow, pos);
+        assert!(game.ensure_lectern_book(ow, pos).is_none());
+        assert!(game
+            .dropped_items
+            .values()
+            .any(|i| i.stack.item_id == book_id));
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merchant_unlocks_trades_with_level_and_restocks() {
+        let (server, dir, uuid) = test_server("merchant-levels");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+        }
+        let villager = game.spawn_mob(crate::mobs::MobKind::Villager, ow, 2.5, -60.0, 0.5);
+        game.handle_use_entity(
+            &uuid,
+            &mcs_protocol::packet::play::sb::UseEntity {
+                target: villager,
+                hand: 0,
+                sneaking: false,
+            },
+        );
+        let window_id = game
+            .players
+            .get(&uuid)
+            .unwrap()
+            .open_window
+            .as_ref()
+            .unwrap()
+            .window_id;
+        {
+            let session = game.merchant_sessions.get(&uuid).unwrap();
+            assert_eq!(session.level(), 1);
+            assert_eq!(crate::merchant::trade_list_packet(window_id, session).trades.len(), 2);
+        }
+        // Earning 10 experience raises the villager to level 2 and unlocks two more offers.
+        {
+            let session = game.merchant_sessions.get_mut(&uuid).unwrap();
+            session.uses[0] = 5; // 5 × 2 xp
+        }
+        {
+            let session = game.merchant_sessions.get(&uuid).unwrap();
+            assert_eq!(session.level(), 2);
+            assert_eq!(crate::merchant::trade_list_packet(window_id, session).trades.len(), 4);
+        }
+        game.handle_select_trade(
+            &uuid,
+            &mcs_protocol::packet::play::sb::SelectTrade { slot: 2 },
+        );
+        {
+            let w = game.players.get(&uuid).unwrap().open_window.clone().unwrap();
+            assert_eq!(w.slots[0].item_id, data::item_id("potato").unwrap());
+            assert_eq!(w.slots[0].count, 16);
+            assert_eq!(w.slots[2].item_id, data::item_id("emerald").unwrap());
+        }
+        // The next half-day period restocks all trades.
+        game.world.day_time += 12_000;
+        game.open_merchant(&uuid);
+        let session = game.merchant_sessions.get(&uuid).unwrap();
+        assert!(session.uses.iter().all(|&u| u == 0), "trades restock on a new half-day");
+        drop(game);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paintings_sign_wax_dye_and_new_item_components() {
+        let (server, dir, uuid) = test_server("paintings-signs");
+        let mut game = server.game.lock().unwrap();
+        let ow = DimensionKind::Overworld;
+        game.world
+            .ensure_chunk(ow, mcs_world::ChunkPos::from_block(0, 0));
+        {
+            let p = game.players.get_mut(&uuid).unwrap();
+            p.x = 0.5;
+            p.y = -60.0;
+            p.z = 0.5;
+            p.held_slot = 0;
+            p.inventory[36] = ItemStack::EMPTY;
+        }
+        // Painting mounted on the east face of a wall block.
+        let wall = BlockPos::new(2, -60, 0);
+        game.set_block_and_broadcast(ow, wall, data::default_state("stone").unwrap(), None);
+        assert!(game.place_painting(ow, wall, 5));
+        let painting_id = game.paintings.keys().copied().next().unwrap();
+        let painting = game.paintings.get(&painting_id).unwrap().clone();
+        assert_eq!(painting.facing, 5);
+        assert_eq!(game.painting_snapshots().len(), 1);
+        game.break_paintings_on_block(ow, wall);
+        assert!(game.paintings.is_empty());
+        assert!(game
+            .dropped_items
+            .values()
+            .any(|i| data::item_name(i.stack.item_id) == Some("painting")));
+
+        // Signs: honeycomb waxes, dye recolors, glow ink sac makes text glow.
+        let sign_pos = BlockPos::new(4, -60, 0);
+        game.set_block_and_broadcast(ow, sign_pos, data::default_state("oak_sign").unwrap(), None);
+        game.ensure_sign(ow, sign_pos);
+        let honeycomb = ItemStack::new(data::item_id("honeycomb").unwrap(), 1);
+        game.players.get_mut(&uuid).unwrap().inventory[36] = honeycomb.clone();
+        assert!(crate::signs::interact_sign(&mut game, &uuid, ow, sign_pos, &honeycomb, 0));
+        assert!(game.ensure_sign(ow, sign_pos).waxed);
+        assert!(game.players.get(&uuid).unwrap().inventory[36].is_empty());
+        game.handle_update_sign(
+            &uuid,
+            &mcs_protocol::packet::play::sb::UpdateSign {
+                location: sign_pos,
+                is_front: true,
+                lines: ["blocked".into(), String::new(), String::new(), String::new()],
+            },
+        );
+        assert_eq!(game.ensure_sign(ow, sign_pos).front[0], "", "waxed signs reject edits");
+        let red = ItemStack::new(data::item_id("red_dye").unwrap(), 1);
+        game.players.get_mut(&uuid).unwrap().inventory[36] = red.clone();
+        assert!(crate::signs::interact_sign(&mut game, &uuid, ow, sign_pos, &red, 0));
+        let state = game.ensure_sign(ow, sign_pos);
+        assert_eq!(state.front_color, "red");
+        let glow = ItemStack::new(data::item_id("glow_ink_sac").unwrap(), 1);
+        assert!(crate::signs::interact_sign(&mut game, &uuid, ow, sign_pos, &glow, 0));
+        let state = game.ensure_sign(ow, sign_pos);
+        assert!(state.front_glowing && state.waxed && state.front_color == "red");
+
+        // Additional item data components survive NBT round trips.
+        let fancy = ItemStack::new(data::item_id("leather_chestplate").unwrap(), 1)
+            .with_lore(vec!["line one".into(), "line two".into()])
+            .with_dyed_color(0x123456)
+            .with_unbreakable(true);
+        let nbt = crate::block_entities::item_to_nbt(&fancy, Some(0)).unwrap();
+        let (_, parsed) = crate::block_entities::item_from_nbt(&nbt).unwrap();
+        assert_eq!(
+            parsed.lore,
+            vec!["line one".to_string(), "line two".to_string()]
+        );
+        assert_eq!(parsed.dyed_color, Some(0x123456));
+        assert!(parsed.unbreakable);
         drop(game);
         let _ = std::fs::remove_dir_all(&dir);
     }

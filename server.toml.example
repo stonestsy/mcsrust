@@ -84,3 +84,26 @@ bans = []
 
 # 出生点保护半径（保留项，当前尚未强制生效）
 spawn_protection = 0
+
+# -------------------------------- 远程控制 ----------------------------------
+
+# Source RCON 远程控制台（TCP），命令以控制台权限（等级 4）执行
+rcon_enabled = false
+rcon_port = 25575
+# 启用 RCON 时密码不能为空
+rcon_password = ""
+
+# 接受 BungeeCord 旧版 IP 转发（握手 host 中携带 uuid 与皮肤属性）
+# 仅在可信代理后方开启；开启后跳过在线验证并使用转发 UUID
+bungeecord = false
+
+# Velocity 现代转发（HMAC-SHA256 签名的 velocity:player_info 登录插件响应）
+# 要求 online_mode = false，且与 bungeecord 互斥；velocity_secret 与 velocity.toml 中一致
+velocity_enabled = false
+velocity_secret = ""
+
+# -------------------------------- 服务器查询 ---------------------------------
+
+# GameSpy4 UDP 查询协议（支持服务器列表/监控工具查询 MOTD、人数与玩家列表）
+query_enabled = false
+query_port = 25565

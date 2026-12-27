@@ -50,6 +50,19 @@
 | `whitelist` | 字符串数组 | `[]` | 初始白名单条目；世界目录存在 `whitelist.txt` 时以文件为准 |
 | `bans` | 字符串数组 | `[]` | 初始封禁名单（默认原因 `"Banned by an operator"`）；世界目录存在 `banned.txt` 时以文件为准 |
 | `spawn_protection` | 整数 | `0` | 出生点保护半径（当前仅保留配置项，尚未在执行层强制生效） |
+| `bungeecord` | 布尔 | `false` | 接受 BungeeCord 旧版 IP 转发（握手 host 携带 `uuid` 与皮肤属性）；开启后跳过在线验证并使用转发 UUID，仅应在可信代理后方开启 |
+| `velocity_enabled` | 布尔 | `false` | 启用 Velocity 现代转发：登录阶段发送 `velocity:player_info` 登录插件请求并校验代理返回的 HMAC-SHA256 签名与玩家信息；要求 `online_mode = false` 且与 `bungeecord` 互斥 |
+| `velocity_secret` | 字符串 | `""` | Velocity 转发密钥（与代理 `velocity.toml` 的 `forwarding.secret` 一致）；启用时不能为空 |
+
+### 远程控制（RCON）与查询
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `rcon_enabled` | 布尔 | `false` | 是否启用 Source RCON 远程控制台（监听 `0.0.0.0:<rcon_port>`） |
+| `rcon_port` | 整数 | `25575` | RCON 监听端口（启用时不能为 0） |
+| `rcon_password` | 字符串 | `""` | RCON 密码；`rcon_enabled = true` 时不能为空 |
+| `query_enabled` | 布尔 | `false` | 是否启用 GameSpy4 UDP 查询监听（`0.0.0.0:<query_port>`），响应握手、挑战令牌、完整状态与玩家列表 |
+| `query_port` | 整数 | `25565` | Query 监听 UDP 端口（启用时不能为 0） |
 
 ### 访问控制文件
 
@@ -96,6 +109,15 @@ bans = []
 spawn_protection = 0
 
 session_server = "https://sessionserver.mojang.com"
+
+rcon_enabled = false
+rcon_port = 25575
+rcon_password = ""
+bungeecord = false
+velocity_enabled = false
+velocity_secret = ""
+query_enabled = false
+query_port = 25565
 ```
 
 ## 命令行覆盖优先级

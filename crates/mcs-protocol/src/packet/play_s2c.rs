@@ -24,6 +24,7 @@ pub const DECLARE_COMMANDS: i32 = 0x10;
 pub const DECLARE_RECIPES: i32 = 0x85;
 pub const ENTITY_EVENT: i32 = 0x22;
 pub const ENTITY_EFFECT: i32 = 0x84;
+pub const ENTITY_EQUIPMENT: i32 = 0x66;
 pub const ENTITY_METADATA: i32 = 0x63;
 pub const ENTITY_TELEPORT: i32 = 0x7d;
 pub const ENTITY_UPDATE_ATTRIBUTES: i32 = 0x83;
@@ -36,6 +37,10 @@ pub const HURT_ANIMATION: i32 = 0x2a;
 pub const INITIALIZE_WORLD_BORDER: i32 = 0x2b;
 pub const KEEP_ALIVE: i32 = 0x2c;
 pub const OPEN_SCREEN: i32 = 0x3b;
+pub const OPEN_SIGN_EDITOR: i32 = 0x3c;
+pub const SET_PASSENGERS: i32 = 0x6b;
+pub const TRADE_LIST: i32 = 0x34;
+pub const VEHICLE_MOVE: i32 = 0x39;
 pub const PLAYER_COMBAT_KILL: i32 = 0x44;
 pub const RECIPE_BOOK_SETTINGS: i32 = 0x4c;
 pub const LOGIN: i32 = 0x31;
@@ -467,7 +472,12 @@ impl BlockEntityInfo {
         w.write_u8((self.local_x & 0x0f) << 4 | (self.local_z & 0x0f));
         w.write_i16(self.y);
         w.write_varint(self.block_entity_type);
-        w.write_option(self.nbt.as_ref(), |w, bytes| w.write_fixed(bytes));
+        // `anonOptionalNbt`: a single TAG_End byte for absent NBT, otherwise the raw
+        // root tag bytes directly (no boolean presence prefix).
+        match &self.nbt {
+            Some(bytes) => w.write_fixed(bytes),
+            None => w.write_u8(0),
+        }
     }
 }
 
@@ -634,7 +644,11 @@ impl Clientbound for BlockEntityData {
     fn write(&self, w: &mut Writer) {
         w.write_pos(self.location);
         w.write_varint(self.action);
-        w.write_option(self.nbt.as_ref(), |w, bytes| w.write_fixed(bytes));
+        // `anonOptionalNbt`: TAG_End byte for absent NBT, raw root tag bytes otherwise.
+        match &self.nbt {
+            Some(bytes) => w.write_fixed(bytes),
+            None => w.write_u8(0),
+        }
     }
 }
 
@@ -929,6 +943,124 @@ impl EntityMetadata {
             entity_id,
             entries: vec![8, 0, flags, 0xff],
         }
+    }
+
+    /// Metadata builder for paintings: index 8 painting variant (type 34, registry id).
+    pub fn painting(entity_id: i32, variant: i32) -> Self {
+        let mut entries = Vec::new();
+        entries.push(8);
+        entries.push(34);
+        let mut w = Writer::new();
+        w.write_varint(variant);
+        entries.extend_from_slice(&w.into_bytes());
+        entries.push(0xff);
+        EntityMetadata { entity_id, entries }
+    }
+
+    /// Metadata builder for item frames: index 8 item stack (type 7), index 9 rotation (int).
+    pub fn item_frame(entity_id: i32, stack: &ItemStack, rotation: i32) -> Self {
+        let mut entries = Vec::new();
+        entries.push(8);
+        entries.push(7);
+        let mut w = Writer::new();
+        stack.write(&mut w);
+        entries.extend_from_slice(&w.into_bytes());
+        entries.push(9);
+        entries.push(1);
+        let mut r = Writer::new();
+        r.write_varint(rotation);
+        entries.extend_from_slice(&r.into_bytes());
+        entries.push(0xff);
+        EntityMetadata { entity_id, entries }
+    }
+}
+
+/// Writes a quantised LP vector (`lpVec3`) in blocks per tick.
+fn write_lp_vec3(w: &mut Writer, v: [f64; 3]) {
+    const MAX_Q: f64 = 32766.0;
+    let clean = |x: f64| {
+        if x.is_nan() {
+            0.0
+        } else {
+            x.clamp(-1.0e9, 1.0e9)
+        }
+    };
+    let x = clean(v[0]);
+    let y = clean(v[1]);
+    let z = clean(v[2]);
+    let len = x.abs().max(y.abs()).max(z.abs());
+    if len < 3.051_944_088_384_301e-5 {
+        w.write_u8(0);
+        return;
+    }
+    let scale = len.ceil() as u64;
+    let partial = scale & 3 != scale;
+    let markers = if partial { scale & 3 | 4 } else { scale };
+    let pack = |c: f64| ((c / scale as f64 * 0.5 + 0.5) * MAX_Q).round() as u64;
+    let packed = markers | pack(x) << 3 | pack(y) << 18 | pack(z) << 33;
+    let lowest = packed as u8;
+    w.write_u8(lowest);
+    w.write_u8((packed >> 8) as u8);
+    w.write_u32((packed >> 16) as u32);
+    if lowest & 4 != 0 {
+        w.write_varint((scale >> 2) as i32);
+    }
+}
+
+/// Set Entity Velocity (`entity_velocity`, 0x65). Velocity is in blocks per tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityVelocity {
+    pub entity_id: i32,
+    pub velocity: (f64, f64, f64),
+}
+
+impl Clientbound for EntityVelocity {
+    const ID: i32 = ENTITY_VELOCITY;
+    fn write(&self, w: &mut Writer) {
+        w.write_varint(self.entity_id);
+        write_lp_vec3(w, [self.velocity.0, self.velocity.1, self.velocity.2]);
+    }
+}
+
+/// Set Equipment (`entity_equipment`, 0x66): items held or worn by an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityEquipment {
+    pub entity_id: i32,
+    /// `(equipment slot id, item)`: 0 = main hand, 1 = off hand, 2 = feet, 3 = legs,
+    /// 4 = chest, 5 = head.
+    pub equipments: Vec<(i8, ItemStack)>,
+}
+
+impl Clientbound for EntityEquipment {
+    const ID: i32 = ENTITY_EQUIPMENT;
+    fn write(&self, w: &mut Writer) {
+        w.write_varint(self.entity_id);
+        // topBitSetTerminatedArray: every slot byte except the last has bit 0x80 set.
+        for (index, (slot, item)) in self.equipments.iter().enumerate() {
+            let last = index + 1 == self.equipments.len();
+            let byte = if last {
+                *slot as u8
+            } else {
+                *slot as u8 | 0x80
+            };
+            w.write_u8(byte);
+            item.write(w);
+        }
+    }
+}
+
+/// Open Sign Editor (`open_sign_entity`, 0x3c): asks the client to open the sign editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenSignEditor {
+    pub location: BlockPos,
+    pub is_front: bool,
+}
+
+impl Clientbound for OpenSignEditor {
+    const ID: i32 = OPEN_SIGN_EDITOR;
+    fn write(&self, w: &mut Writer) {
+        w.write_pos(self.location);
+        w.write_bool(self.is_front);
     }
 }
 
@@ -1489,6 +1621,116 @@ impl Clientbound for HurtAnimation {
     }
 }
 
+/// Set Passengers (`set_passengers`, 0x6b): the entity ids riding the given entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetPassengers {
+    pub entity_id: i32,
+    pub passengers: Vec<i32>,
+}
+
+impl Clientbound for SetPassengers {
+    const ID: i32 = SET_PASSENGERS;
+    fn write(&self, w: &mut Writer) {
+        w.write_varint(self.entity_id);
+        w.write_varint(self.passengers.len() as i32);
+        for passenger in &self.passengers {
+            w.write_varint(*passenger);
+        }
+    }
+}
+
+/// Move Vehicle (`vehicle_move`, 0x39): server correction of a ridden vehicle's transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleMove {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl Clientbound for VehicleMove {
+    const ID: i32 = VEHICLE_MOVE;
+    fn write(&self, w: &mut Writer) {
+        w.write_f64(self.x);
+        w.write_f64(self.y);
+        w.write_f64(self.z);
+        w.write_f32(self.yaw);
+        w.write_f32(self.pitch);
+    }
+}
+
+/// One item requirement of a villager trade (no component predicates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradeOfferInput {
+    pub item_id: i32,
+    pub count: i32,
+}
+
+impl TradeOfferInput {
+    fn write(&self, w: &mut Writer) {
+        w.write_varint(self.item_id);
+        w.write_varint(self.count);
+        w.write_varint(0); // ExactComponentMatcher: no component predicates
+    }
+}
+
+/// A single merchant offer in a [`TradeList`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeOffer {
+    pub input1: TradeOfferInput,
+    pub output: ItemStack,
+    pub input2: Option<TradeOfferInput>,
+    pub disabled: bool,
+    pub uses: i32,
+    pub max_uses: i32,
+    pub xp: i32,
+    pub special_price: i32,
+    pub price_multiplier: f32,
+    pub demand: i32,
+}
+
+/// Trade List (`trade_list`, 0x34): the offers shown in a merchant window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeList {
+    pub window_id: i32,
+    pub trades: Vec<TradeOffer>,
+    pub villager_level: i32,
+    pub experience: i32,
+    pub is_regular_villager: bool,
+    pub can_restock: bool,
+}
+
+impl Clientbound for TradeList {
+    const ID: i32 = TRADE_LIST;
+    fn write(&self, w: &mut Writer) {
+        w.write_varint(self.window_id);
+        w.write_varint(self.trades.len() as i32);
+        for trade in &self.trades {
+            trade.input1.write(w);
+            trade.output.write(w);
+            match &trade.input2 {
+                Some(input2) => {
+                    w.write_bool(true);
+                    input2.write(w);
+                }
+                None => w.write_bool(false),
+            }
+            w.write_bool(trade.disabled);
+            w.write_i32(trade.uses);
+            w.write_i32(trade.max_uses);
+            w.write_i32(trade.xp);
+            w.write_i32(trade.special_price);
+            w.write_f32(trade.price_multiplier);
+            w.write_i32(trade.demand);
+        }
+        w.write_varint(self.villager_level);
+        w.write_varint(self.experience);
+        w.write_bool(self.is_regular_villager);
+        w.write_bool(self.can_restock);
+    }
+}
+
 /// Raw pre-encoded body packet (declare recipes, tags, advancements).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawBody<const ID: i32> {
@@ -1743,5 +1985,74 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn entity_equipment_uses_top_bit_terminated_entries() {
+        let bow = ItemStack::new(42, 1);
+        let packet = EntityEquipment {
+            entity_id: 7,
+            equipments: vec![(0, bow.clone()), (5, ItemStack::EMPTY)],
+        };
+        let encoded = encode(&packet);
+        let mut r = Reader::new(&encoded.body);
+        assert_eq!(r.read_varint().unwrap(), 7);
+        assert_eq!(r.read_u8().unwrap(), 0x80, "first slot keeps going");
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 42);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 5, "last slot has the top bit clear");
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert!(r.is_empty());
+
+        let single = EntityEquipment {
+            entity_id: 8,
+            equipments: vec![(0, bow)],
+        };
+        let encoded = encode(&single);
+        let mut r = Reader::new(&encoded.body);
+        assert_eq!(r.read_varint().unwrap(), 8);
+        assert_eq!(r.read_u8().unwrap(), 0, "a single entry is already terminated");
+    }
+
+    #[test]
+    fn block_entity_nbt_uses_anonymous_optional_encoding() {
+        // TAG_Compound, empty name, TAG_End payload.
+        let nbt = vec![0x0a, 0x00, 0x00];
+        let with_nbt = BlockEntityInfo {
+            local_x: 1,
+            local_z: 2,
+            y: 64,
+            block_entity_type: 3,
+            nbt: Some(nbt.clone()),
+        };
+        let mut w = Writer::new();
+        with_nbt.write(&mut w);
+        let bytes = w.into_bytes();
+        assert_eq!(&bytes[..4], &[0x12, 0x00, 0x40, 0x03]);
+        assert_eq!(&bytes[4..], &nbt[..], "root tag bytes follow with no bool prefix");
+
+        let without_nbt = BlockEntityInfo {
+            local_x: 0,
+            local_z: 0,
+            y: 0,
+            block_entity_type: 0,
+            nbt: None,
+        };
+        let mut w = Writer::new();
+        without_nbt.write(&mut w);
+        assert_eq!(&w.into_bytes()[..], &[0, 0, 0, 0, 0], "absent NBT is a single TAG_End");
+
+        let data = BlockEntityData {
+            location: BlockPos::new(1, 2, 3),
+            action: 1,
+            nbt: Some(nbt.clone()),
+        };
+        let encoded = encode(&data);
+        let mut r = Reader::new(&encoded.body);
+        let _ = r.read_pos().unwrap();
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.take_rest(), &nbt[..]);
     }
 }

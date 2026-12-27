@@ -239,6 +239,7 @@ impl Game {
                 slots: state.slots.to_vec(),
                 pos: Some(pos),
                 dim: Some(dim),
+                vehicle: None,
                 rename: String::new(),
             });
             player.send_cb(&cb::OpenScreen {

@@ -241,6 +241,12 @@ pub fn use_held_potion(game: &mut Game, uuid: &Uuid) -> bool {
 impl Game {
     /// Handles the `use_item` packet (right-click with the held item).
     pub fn handle_use_item(&mut self, uuid: &Uuid, _item: &UseItem) {
+        if self.handle_spawn_egg_use(uuid) {
+            return;
+        }
+        if self.handle_vehicle_item_use(uuid) {
+            return;
+        }
         if crate::survival::use_held_consumable(self, uuid) {
             return;
         }

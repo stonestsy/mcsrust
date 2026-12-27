@@ -143,7 +143,15 @@ async fn handshake_and_login(
             Ok(Flow::Done)
         }
         2 => {
-            login_flow(server, reader, writer, peer, handshake.protocol_version).await
+            login_flow(
+                server,
+                reader,
+                writer,
+                peer,
+                handshake.protocol_version,
+                &handshake.server_host,
+            )
+            .await
         }
         _ => Ok(Flow::Done),
     }
@@ -187,12 +195,87 @@ async fn send_login_disconnect(writer: &mut PacketWriter<OwnedWriteHalf>, messag
     Ok(())
 }
 
+/// Parses BungeeCord legacy forwarding data embedded in the handshake host field:
+/// `host\0ip\0uuid\0properties-json`.
+fn parse_bungee_forwarding(host: &str) -> Option<Profile> {
+    let parts: Vec<&str> = host.split('\0').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let uuid = Uuid::parse_str(parts[2].trim()).ok()?;
+    let props_json: serde_json::Value = serde_json::from_str(parts[3]).ok()?;
+    let mut properties = Vec::new();
+    if let Some(arr) = props_json.as_array() {
+        for p in arr {
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let signature = p
+                .get("signature")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if !name.is_empty() {
+                properties.push((name, value, signature));
+            }
+        }
+    }
+    Some(Profile {
+        uuid,
+        name: String::new(),
+        properties,
+    })
+}
+
+/// Performs Velocity modern forwarding: sends a `velocity:player_info` login plugin
+/// request and validates the signed response returned by the proxy.
+async fn velocity_login(
+    server: &Arc<Server>,
+    reader: &mut PacketReader<OwnedReadHalf>,
+    writer: &mut PacketWriter<OwnedWriteHalf>,
+) -> Result<Option<Profile>, ConnError> {
+    send(
+        writer,
+        &mcs_protocol::packet::encode(&login::cb::LoginPluginRequest {
+            message_id: 1,
+            channel: "velocity:player_info".to_string(),
+            data: vec![1],
+        }),
+    )
+    .await?;
+    let Some(packet) = read_timeout(reader, LOGIN_TIMEOUT).await? else {
+        return Ok(None);
+    };
+    if packet.id != login::sb::LOGIN_PLUGIN_RESPONSE {
+        return Ok(None);
+    }
+    let Ok(response) = packet.decode::<login::sb::LoginPluginResponse>() else {
+        return Ok(None);
+    };
+    if response.message_id != 1 || !response.successful {
+        return Ok(None);
+    }
+    let Some(payload) = response.data else {
+        return Ok(None);
+    };
+    let Some(verified) =
+        crate::velocity::verify_forwarding(&server.config.velocity_secret, &payload)
+    else {
+        debug!("invalid Velocity forwarding signature");
+        return Ok(None);
+    };
+    Ok(Some(Profile {
+        uuid: verified.uuid,
+        name: verified.name,
+        properties: verified.properties,
+    }))
+}
+
 async fn login_flow(
     server: &Arc<Server>,
     reader: &mut PacketReader<OwnedReadHalf>,
     writer: &mut PacketWriter<OwnedWriteHalf>,
     peer: SocketAddr,
     protocol_version: i32,
+    handshake_host: &str,
 ) -> Result<Flow, ConnError> {
     if protocol_version != PROTOCOL_VERSION {
         let _ = send_login_disconnect(writer, &format!("Incompatible client! Please use {VERSION_NAME}")).await;
@@ -213,7 +296,20 @@ async fn login_flow(
         return Ok(Flow::Done);
     }
 
-    let profile = if server.config.online_mode {
+    let profile = if server.config.velocity_enabled {
+        let Some(profile) = velocity_login(server, reader, writer).await? else {
+            let _ = send_login_disconnect(writer, "Unable to verify player details").await;
+            return Ok(Flow::Done);
+        };
+        profile
+    } else if server.config.bungeecord {
+        let Some(mut forwarded) = parse_bungee_forwarding(handshake_host) else {
+            let _ = send_login_disconnect(writer, "Invalid BungeeCord forwarding data").await;
+            return Ok(Flow::Done);
+        };
+        forwarded.name = username.clone();
+        forwarded
+    } else if server.config.online_mode {
         let Some(keys) = server.keys.as_ref() else {
             warn!("online mode enabled but no RSA keys were generated");
             return Ok(Flow::Done);
@@ -586,8 +682,9 @@ fn dispatch_packet(server: &Arc<Server>, uuid: &Uuid, packet: &RawPacket) {
             }
         }
         sb::INTERACT => {
-            // Right-click on an entity: decoded for validation, no entity interaction yet.
-            let _ = packet.decode::<sb::UseEntity>();
+            if let Ok(p) = packet.decode::<sb::UseEntity>() {
+                game.handle_use_entity(uuid, &p);
+            }
         }
         sb::WINDOW_CLICK => {
             if let Ok(p) = packet.decode::<sb::WindowClick>() {
@@ -639,7 +736,35 @@ fn dispatch_packet(server: &Arc<Server>, uuid: &Uuid, packet: &RawPacket) {
                 }
             }
         }
-        sb::PLAYER_ABILITIES | sb::PLAYER_COMMAND | sb::PONG => {}
+        sb::PLAYER_COMMAND => {
+            if let Ok(p) = packet.decode::<sb::PlayerCommand>() {
+                // action 0 = start sneaking, which dismounts a ridden vehicle.
+                if p.action_id == 0 {
+                    game.dismount_vehicle(uuid);
+                }
+            }
+        }
+        sb::PLAYER_ABILITIES | sb::PONG => {}
+        sb::SELECT_TRADE => {
+            if let Ok(p) = packet.decode::<sb::SelectTrade>() {
+                game.handle_select_trade(uuid, &p);
+            }
+        }
+        sb::SET_BEACON_EFFECT => {
+            if let Ok(p) = packet.decode::<sb::SetBeaconEffect>() {
+                game.handle_set_beacon_effect(uuid, &p);
+            }
+        }
+        sb::VEHICLE_MOVE => {
+            if let Ok(p) = packet.decode::<sb::VehicleMove>() {
+                game.handle_vehicle_move(uuid, &p);
+            }
+        }
+        sb::STEER_BOAT => {
+            if let Ok(p) = packet.decode::<sb::SteerBoat>() {
+                game.handle_steer_boat(uuid, &p);
+            }
+        }
         sb::USE_ITEM => {
             if let Ok(p) = packet.decode::<sb::UseItem>() {
                 game.handle_use_item(uuid, &p);
@@ -653,6 +778,11 @@ fn dispatch_packet(server: &Arc<Server>, uuid: &Uuid, packet: &RawPacket) {
         sb::ENCHANT_ITEM => {
             if let Ok(p) = packet.decode::<sb::EnchantItem>() {
                 game.handle_enchant_item(uuid, &p);
+            }
+        }
+        sb::UPDATE_SIGN => {
+            if let Ok(p) = packet.decode::<sb::UpdateSign>() {
+                game.handle_update_sign(uuid, &p);
             }
         }
         sb::PLAYER_ACTION => {

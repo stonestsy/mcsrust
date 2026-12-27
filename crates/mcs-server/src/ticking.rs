@@ -615,6 +615,8 @@ fn decay_leaf(game: &mut Game, dim: DimensionKind, pos: BlockPos, old_state: u16
     if !game.apply_block_change(dim, pos, 0) {
         return;
     }
+    // Leaves attenuate sky light, so removing one brightens the cells below it.
+    game.send_light_updates(dim, &[pos]);
     game.broadcast_level_event(dim, pos, 2001, i32::from(old_state));
     for (dx, dy, dz) in DIRECTIONS {
         let n = pos.offset(dx, dy, dz);

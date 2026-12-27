@@ -31,6 +31,15 @@ pub enum WindowKind {
     Brewing,
     Enchant,
     Hopper,
+    Dispenser,
+    Merchant,
+    Stonecutter,
+    Smithing,
+    Grindstone,
+    Cartography,
+    Loom,
+    Lectern,
+    Beacon,
 }
 
 /// A container window currently opened by a player.
@@ -44,6 +53,8 @@ pub struct OpenWindow {
     pub slots: Vec<ItemStack>,
     pub pos: Option<BlockPos>,
     pub dim: Option<DimensionKind>,
+    /// Vehicle whose storage is open (chest/hopper minecart, chest boat), if any.
+    pub vehicle: Option<i32>,
     /// Current anvil rename text.
     pub rename: String,
 }
@@ -109,7 +120,7 @@ pub(crate) fn insert_item_into_inventory(
 }
 
 /// Inserts `item` into a slot range; returns the leftover.
-fn insert_into_range(slots: &mut [ItemStack], (start, end): (usize, usize), item: ItemStack) -> ItemStack {
+pub(crate) fn insert_into_range(slots: &mut [ItemStack], (start, end): (usize, usize), item: ItemStack) -> ItemStack {
     if item.is_empty() {
         return item;
     }
@@ -146,7 +157,7 @@ fn insert_into_range(slots: &mut [ItemStack], (start, end): (usize, usize), item
     leftover
 }
 
-fn range_can_fit(slots: &[ItemStack], (start, end): (usize, usize), item: ItemStack) -> bool {
+pub(crate) fn range_can_fit(slots: &[ItemStack], (start, end): (usize, usize), item: ItemStack) -> bool {
     let max_stack = max_stack_for(&item);
     let mut remaining = item.count;
     for stack in &slots[start..end] {
@@ -162,7 +173,7 @@ fn range_can_fit(slots: &[ItemStack], (start, end): (usize, usize), item: ItemSt
     remaining <= 0
 }
 
-fn consume_one(stack: &mut ItemStack) {
+pub(crate) fn consume_one(stack: &mut ItemStack) {
     if stack.count > 0 {
         stack.count -= 1;
         if stack.count <= 0 {
@@ -190,19 +201,20 @@ fn recompute_result(slots: &mut [ItemStack], result_slot: usize, grid: (usize, u
     slots[result_slot] = recipe;
 }
 
-struct ClickCtx {
+pub(crate) struct ClickCtx {
     result_slot: Option<usize>,
     /// `(result slot, grid range, grid width)`.
-    craft: Option<(usize, (usize, usize), usize)>,
-    container_len: usize,
-    storage: (usize, usize),
+    pub(crate) craft: Option<(usize, (usize, usize), usize)>,
+    pub(crate) container_len: usize,
+    pub(crate) storage: (usize, usize),
     /// Container slots that reject manual placement (furnace/anvil output etc.).
-    blocked_slots: &'static [usize],
+    pub(crate) blocked_slots: &'static [usize],
     furnace: bool,
     hopper: bool,
+    smithing: bool,
 }
 
-fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
+pub(crate) fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
     match window {
         None => ClickCtx {
             result_slot: Some(0),
@@ -212,6 +224,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
             blocked_slots: &[],
             furnace: false,
             hopper: false,
+            smithing: false,
         },
         Some(w) => {
             let len = w.slots.len();
@@ -222,6 +235,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[],
+                    smithing: false,
                     furnace: false,
                     hopper: false,
                 },
@@ -231,6 +245,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[],
+                    smithing: false,
                     furnace: false,
                     hopper: false,
                 },
@@ -240,6 +255,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[2],
+                    smithing: false,
                     furnace: true,
                     hopper: false,
                 },
@@ -249,6 +265,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[2],
+                    smithing: false,
                     furnace: false,
                     hopper: false,
                 },
@@ -258,6 +275,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[],
+                    smithing: false,
                     furnace: false,
                     hopper: false,
                 },
@@ -267,6 +285,7 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[],
+                    smithing: false,
                     furnace: false,
                     hopper: false,
                 },
@@ -276,8 +295,79 @@ fn click_context(window: Option<&OpenWindow>) -> ClickCtx {
                     container_len: len,
                     storage: (len, len + 36),
                     blocked_slots: &[],
+                    smithing: false,
                     furnace: false,
                     hopper: true,
+                },
+                WindowKind::Dispenser => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Merchant => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[0, 1, 2],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Stonecutter => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[1],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Smithing => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[3],
+                    smithing: true,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Grindstone | WindowKind::Cartography => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[2],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Loom => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[3],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
+                },
+                WindowKind::Lectern | WindowKind::Beacon => ClickCtx {
+                    result_slot: None,
+                    craft: None,
+                    container_len: len,
+                    storage: (len, len + 36),
+                    blocked_slots: &[],
+                    smithing: false,
+                    furnace: false,
+                    hopper: false,
                 },
             }
         }
@@ -307,6 +397,15 @@ fn click_pickup(slots: &mut [ItemStack], cursor: &mut ItemStack, click: &WindowC
     // Armor slots (5..=8) only accept armor pieces of the matching type.
     if ctx.container_len == 0 && (5..=8).contains(&slot) && !cursor.is_empty() {
         if data::armor_slot(cursor.item_id) != Some(slot - 5) {
+            return;
+        }
+    }
+    // Smithing table: slot 0 takes smithing templates, slots 1/2 take base/addition items.
+    if ctx.smithing && slot < 3 && !cursor.is_empty() {
+        let name = data::item_name(cursor.item_id).unwrap_or("");
+        let is_template = name.ends_with("smithing_template");
+        let accepted = if slot == 0 { is_template } else { !is_template };
+        if !accepted {
             return;
         }
     }
@@ -438,7 +537,35 @@ fn click_shift(slots: &mut Vec<ItemStack>, cursor: &mut ItemStack, click: &Windo
                 }
             } else if ctx.hopper {
                 // Hopper: all 5 slots are plain storage.
-                insert_into_range(slots, (0, 5), item)
+                if ctx.container_len >= 5 {
+                    insert_into_range(slots, (0, 5), item)
+                } else {
+                    insert_into_range(slots, (start, ctx.container_len), item)
+                }
+            } else if ctx.smithing && ctx.container_len == 4 {
+                // Smithing table: template -> slot 0, netherite ingot -> addition slot 2,
+                // everything else -> base slot 1.
+                let name = data::item_name(item.item_id).unwrap_or("");
+                let range = if name.ends_with("smithing_template") {
+                    (0, 1)
+                } else if name == "netherite_ingot" {
+                    (2, 3)
+                } else {
+                    (1, 2)
+                };
+                insert_into_range(slots, range, item)
+            } else if !ctx.blocked_slots.is_empty() {
+                // Workstation windows (merchant/stonecutter/smithing/grindstone/...):
+                // only the input slots before the blocked result slot accept items.
+                let end = ctx
+                    .blocked_slots
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= start)
+                    .min()
+                    .unwrap_or(ctx.container_len)
+                    .min(ctx.container_len);
+                insert_into_range(slots, (start, end), item)
             } else if ctx.container_len == 5 {
                 // Brewing stand: fuel to slot 4, potions to slots 1..4, else ingredient slot 0.
                 let name = data::item_name(item.item_id).unwrap_or("");
@@ -548,7 +675,7 @@ fn click_drop(slots: &mut [ItemStack], click: &WindowClick, ctx: &ClickCtx) {
     }
 }
 
-fn apply_click(slots: &mut Vec<ItemStack>, cursor: &mut ItemStack, click: &WindowClick, ctx: &ClickCtx) {
+pub(crate) fn apply_click(slots: &mut Vec<ItemStack>, cursor: &mut ItemStack, click: &WindowClick, ctx: &ClickCtx) {
     match click.mode {
         0 => click_pickup(slots, cursor, click, ctx),
         1 => click_shift(slots, cursor, click, ctx),
@@ -589,7 +716,7 @@ pub fn close_window_into(
                     }
                 }
             }
-            WindowKind::Furnace | WindowKind::Brewing | WindowKind::Hopper => {
+            WindowKind::Furnace | WindowKind::Brewing | WindowKind::Hopper | WindowKind::Dispenser => {
                 // Contents stay in the block's own inventory.
             }
             WindowKind::Anvil => {
@@ -602,6 +729,48 @@ pub fn close_window_into(
             }
             WindowKind::Enchant => {
                 for item in w.slots.iter().take(2) {
+                    if !item.is_empty() {
+                        let _ = insert_item_into_inventory(inventory, item.clone());
+                    }
+                }
+            }
+            WindowKind::Merchant => {
+                // Merchant slots 0..=2 are ghost previews; real items live in the inventory.
+            }
+            WindowKind::Stonecutter => {
+                if let Some(item) = w.slots.first() {
+                    if !item.is_empty() {
+                        let _ = insert_item_into_inventory(inventory, item.clone());
+                    }
+                }
+            }
+            WindowKind::Smithing => {
+                for item in w.slots.iter().take(3) {
+                    if !item.is_empty() {
+                        let _ = insert_item_into_inventory(inventory, item.clone());
+                    }
+                }
+            }
+            WindowKind::Grindstone | WindowKind::Cartography => {
+                for item in w.slots.iter().take(2) {
+                    if !item.is_empty() {
+                        let _ = insert_item_into_inventory(inventory, item.clone());
+                    }
+                }
+            }
+            WindowKind::Loom => {
+                for item in w.slots.iter().take(3) {
+                    if !item.is_empty() {
+                        let _ = insert_item_into_inventory(inventory, item.clone());
+                    }
+                }
+            }
+            WindowKind::Lectern => {
+                // The book in the lectern slot belongs to the lectern and is synced on every
+                // click; closing the window does not return it to the player.
+            }
+            WindowKind::Beacon => {
+                if let Some(item) = w.slots.first() {
                     if !item.is_empty() {
                         let _ = insert_item_into_inventory(inventory, item.clone());
                     }
@@ -692,6 +861,7 @@ impl Game {
                 slots: vec![ItemStack::EMPTY; 10],
                 pos: None,
                 dim: None,
+                vehicle: None,
                 rename: String::new(),
             });
             player.send_cb(&cb::OpenScreen {
@@ -738,6 +908,7 @@ impl Game {
                 slots: slots.to_vec(),
                 pos: Some(pos),
                 dim: Some(dim),
+                vehicle: None,
                 rename: String::new(),
             });
             player.send_cb(&cb::OpenScreen {
@@ -776,6 +947,7 @@ impl Game {
                 slots: vec![ItemStack::EMPTY; 3],
                 pos: Some(pos),
                 dim: Some(dim),
+                vehicle: None,
                 rename: String::new(),
             });
             player.send_cb(&cb::OpenScreen {
@@ -852,6 +1024,17 @@ impl Game {
             self.anvil_click(player, click);
             return;
         }
+        if kind == Some(WindowKind::Merchant) {
+            crate::merchant::merchant_click(self, player, click);
+            return;
+        }
+        if matches!(
+            kind,
+            Some(WindowKind::Stonecutter | WindowKind::Smithing | WindowKind::Grindstone)
+        ) {
+            crate::workstations::workstation_click(self, player, click);
+            return;
+        }
         let Some(mut window) = player.open_window.take() else {
             // Player inventory window 0.
             let ctx = click_context(None);
@@ -879,6 +1062,7 @@ impl Game {
         let window_kind = window.kind;
         let dim = window.dim;
         let pos = window.pos;
+        let vehicle_id = window.vehicle;
         let window_id = window.window_id;
         player.open_window = Some(window);
         match window_kind {
@@ -890,6 +1074,12 @@ impl Game {
                                 std::array::from_fn(|_| ItemStack::EMPTY);
                             stored.clone_from_slice(&w.slots);
                             self.store_chest_slots(dim, pos, &stored);
+                        }
+                    }
+                } else if let (Some(vehicle_id), Some(w)) = (vehicle_id, player.open_window.as_ref()) {
+                    if let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) {
+                        if vehicle.slots.len() == w.slots.len() {
+                            vehicle.slots.clone_from_slice(&w.slots);
                         }
                     }
                 }
@@ -915,6 +1105,28 @@ impl Game {
             WindowKind::Hopper => {
                 if let (Some(dim), Some(pos)) = (dim, pos) {
                     self.apply_hopper_click(player, dim, pos, window_id);
+                } else if let (Some(vehicle_id), Some(w)) = (vehicle_id, player.open_window.as_ref()) {
+                    if let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) {
+                        if vehicle.slots.len() == w.slots.len() {
+                            vehicle.slots.clone_from_slice(&w.slots);
+                        }
+                    }
+                }
+            }
+            WindowKind::Dispenser => {
+                if let (Some(dim), Some(pos)) = (dim, pos) {
+                    self.apply_dispenser_click(player, dim, pos, window_id);
+                }
+            }
+            WindowKind::Lectern => {
+                if let (Some(dim), Some(pos)) = (dim, pos) {
+                    let book = player
+                        .open_window
+                        .as_ref()
+                        .and_then(|w| w.slots.first())
+                        .filter(|stack| !stack.is_empty())
+                        .cloned();
+                    self.set_lectern_book(dim, pos, book);
                 }
             }
             _ => {}

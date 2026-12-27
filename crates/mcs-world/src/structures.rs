@@ -7,6 +7,7 @@ use mcs_data as data;
 use mcs_nbt::Tag;
 
 use crate::chunk::{BlockEntity, Chunk, ChunkPos, DimensionInfo};
+use crate::nether::NetherGenerator;
 use crate::noise::{Biome, NoiseTerrain, WATER_LEVEL};
 
 const VILLAGE_SPACING: i32 = 512;
@@ -24,9 +25,12 @@ const MONUMENT_SPACING: i32 = 640;
 const MANSION_SPACING: i32 = 1024;
 const BASTION_SPACING: i32 = 384;
 const TRIAL_SPACING: i32 = 1024;
-const GEODE_SPACING: i32 = 160;
 const FOSSIL_SPACING: i32 = 320;
 const END_CITY_SPACING: i32 = 512;
+/// How far a surface structure anchor may slide to find a valid biome / dry, level land.
+const SITE_SEARCH_RADIUS: i32 = 72;
+/// Extra overlap margin used when a relocated structure may slide into the chunk.
+const SITE_MARGIN: i32 = SITE_SEARCH_RADIUS + 24;
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -127,6 +131,110 @@ impl<'a> Build<'a> {
     }
 }
 
+/// Searches outward from `(ax, az)` in rings for a column accepted by `ok`, returning
+/// `(x, z, surface_y, biome)`. Keeps structure placement deterministic while nudging
+/// anchors that landed on water or an unsuitable biome onto nearby valid land.
+fn find_structure_site(
+    terrain: &NoiseTerrain,
+    ax: i32,
+    az: i32,
+    radius: i32,
+    step: i32,
+    mut ok: impl FnMut(i32, i32, i32, Biome) -> bool,
+) -> Option<(i32, i32, i32, Biome)> {
+    let check = |x: i32,
+                 z: i32,
+                 ok: &mut dyn FnMut(i32, i32, i32, Biome) -> bool|
+     -> Option<(i32, i32, i32, Biome)> {
+        let gy = terrain.height_at(x, z);
+        let biome = terrain.biome_at(x, z, gy);
+        ok(x, z, gy, biome).then_some((x, z, gy, biome))
+    };
+    if let Some(site) = check(ax, az, &mut ok) {
+        return Some(site);
+    }
+    let mut r = step;
+    while r <= radius {
+        let mut t = -r;
+        while t <= r {
+            for (x, z) in [
+                (ax + t, az - r),
+                (ax + t, az + r),
+                (ax - r, az + t),
+                (ax + r, az + t),
+            ] {
+                if let Some(site) = check(x, z, &mut ok) {
+                    return Some(site);
+                }
+            }
+            t += step;
+        }
+        r += step;
+    }
+    None
+}
+
+/// Resolves a village grid cell to a concrete village site `(x, z, surface_y, biome)`:
+/// the rolled anchor, or the nearest reasonably level, dry, village-friendly column
+/// within [`SITE_SEARCH_RADIUS`] blocks.
+fn village_site(
+    terrain: &NoiseTerrain,
+    cell_x: i32,
+    cell_z: i32,
+) -> Option<(i32, i32, i32, Biome)> {
+    let h = cell_hash(terrain.seed(), cell_x, cell_z, 0x51_11);
+    if h % 100 >= 60 {
+        return None;
+    }
+    let ax = cell_x * VILLAGE_SPACING + 64 + ((h >> 8) % 384) as i32;
+    let az = cell_z * VILLAGE_SPACING + 64 + ((h >> 20) % 384) as i32;
+    find_structure_site(terrain, ax, az, SITE_SEARCH_RADIUS, 8, |x, z, gy, biome| {
+        if !(WATER_LEVEL + 2..=100).contains(&gy) {
+            return false;
+        }
+        if !matches!(
+            biome,
+            Biome::Plains
+                | Biome::Forest
+                | Biome::Savanna
+                | Biome::Desert
+                | Biome::Taiga
+                | Biome::BirchForest
+                | Biome::SnowyPlains
+                | Biome::SunflowerPlains
+        ) {
+            return false;
+        }
+        // Keep villages off steep hillsides: the outer quarters must be near the centre.
+        [(12, 0), (-12, 0), (0, 12), (0, -12)]
+            .iter()
+            .all(|&(dx, dz)| (terrain.height_at(x + dx, z + dz) - gy).abs() <= 7)
+    })
+}
+
+/// Returns the village sites `(x, z, surface_y)` whose centre lies within `radius` blocks
+/// of `(x, z)` for the given world seed. Used by the server to populate villages with
+/// villagers, iron golems and farm animals when a player comes near.
+pub fn village_sites_near(seed: i64, x: i32, z: i32, radius: i32) -> Vec<(i32, i32, i32)> {
+    let terrain = NoiseTerrain::new(seed);
+    let reach = radius + 40 + SITE_SEARCH_RADIUS;
+    let cells_x0 = (x - reach).div_euclid(VILLAGE_SPACING);
+    let cells_x1 = (x + reach).div_euclid(VILLAGE_SPACING);
+    let cells_z0 = (z - reach).div_euclid(VILLAGE_SPACING);
+    let cells_z1 = (z + reach).div_euclid(VILLAGE_SPACING);
+    let mut out = Vec::new();
+    for cx in cells_x0..=cells_x1 {
+        for cz in cells_z0..=cells_z1 {
+            if let Some((vx, vz, gy, _)) = village_site(&terrain, cx, cz) {
+                if (vx - x).abs() <= radius && (vz - z).abs() <= radius {
+                    out.push((vx, vz, gy));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Emits overworld structures intersecting the chunk at `pos`.
 pub fn generate_overworld(
     terrain: &NoiseTerrain,
@@ -142,37 +250,19 @@ pub fn generate_overworld(
     };
 
     // --- Villages -------------------------------------------------------------------
-    let cells_x0 = (ox - 40).div_euclid(VILLAGE_SPACING);
-    let cells_x1 = (ox + 16 + 40).div_euclid(VILLAGE_SPACING);
-    let cells_z0 = (oz - 40).div_euclid(VILLAGE_SPACING);
-    let cells_z1 = (oz + 16 + 40).div_euclid(VILLAGE_SPACING);
+    // The cell range is widened by the relocation radius so a village that slides onto
+    // neighboring chunks still stitches together from both sides.
+    let margin = 40 + SITE_MARGIN;
+    let cells_x0 = (ox - margin).div_euclid(VILLAGE_SPACING);
+    let cells_x1 = (ox + 16 + margin).div_euclid(VILLAGE_SPACING);
+    let cells_z0 = (oz - margin).div_euclid(VILLAGE_SPACING);
+    let cells_z1 = (oz + 16 + margin).div_euclid(VILLAGE_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
-            let h = cell_hash(seed, cell_x, cell_z, 0x51_11);
-            if h % 100 >= 45 {
+            let Some((cx, cz, gy, biome)) = village_site(terrain, cell_x, cell_z) else {
                 continue;
-            }
-            let cx = cell_x * VILLAGE_SPACING + 64 + ((h >> 8) % 384) as i32;
-            let cz = cell_z * VILLAGE_SPACING + 64 + ((h >> 20) % 384) as i32;
+            };
             if !overlaps(cx, cz, 24) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 100 {
-                continue;
-            }
-            let biome = terrain.biome_at(cx, cz, gy);
-            if !matches!(
-                biome,
-                Biome::Plains
-                    | Biome::Forest
-                    | Biome::Savanna
-                    | Biome::Desert
-                    | Biome::Taiga
-                    | Biome::BirchForest
-                    | Biome::SnowyPlains
-                    | Biome::SunflowerPlains
-            ) {
                 continue;
             }
             let mut b = Build {
@@ -187,23 +277,24 @@ pub fn generate_overworld(
     }
 
     // --- Ruined portals -------------------------------------------------------------
-    let cells_x0 = (ox - 12).div_euclid(PORTAL_SPACING);
-    let cells_x1 = (ox + 16 + 12).div_euclid(PORTAL_SPACING);
-    let cells_z0 = (oz - 12).div_euclid(PORTAL_SPACING);
-    let cells_z1 = (oz + 16 + 12).div_euclid(PORTAL_SPACING);
+    let cells_x0 = (ox - 12 - 48).div_euclid(PORTAL_SPACING);
+    let cells_x1 = (ox + 16 + 12 + 48).div_euclid(PORTAL_SPACING);
+    let cells_z0 = (oz - 12 - 48).div_euclid(PORTAL_SPACING);
+    let cells_z1 = (oz + 16 + 12 + 48).div_euclid(PORTAL_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_22);
             if h % 100 >= 42 {
                 continue;
             }
-            let cx = cell_x * PORTAL_SPACING + 48 + ((h >> 8) % 160) as i32;
-            let cz = cell_z * PORTAL_SPACING + 48 + ((h >> 20) % 160) as i32;
-            if !overlaps(cx, cz, 10) {
+            let ax = cell_x * PORTAL_SPACING + 48 + ((h >> 8) % 160) as i32;
+            let az = cell_z * PORTAL_SPACING + 48 + ((h >> 20) % 160) as i32;
+            let Some((cx, cz, gy, _)) = find_structure_site(terrain, ax, az, 48, 8, |_, _, gy, _| {
+                (WATER_LEVEL + 2..=110).contains(&gy)
+            }) else {
                 continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 110 {
+            };
+            if !overlaps(cx, cz, 10) {
                 continue;
             }
             let mut b = Build {
@@ -218,26 +309,31 @@ pub fn generate_overworld(
     }
 
     // --- Desert pyramids ------------------------------------------------------------
-    let cells_x0 = (ox - 16).div_euclid(PYRAMID_SPACING);
-    let cells_x1 = (ox + 16 + 16).div_euclid(PYRAMID_SPACING);
-    let cells_z0 = (oz - 16).div_euclid(PYRAMID_SPACING);
-    let cells_z1 = (oz + 16 + 16).div_euclid(PYRAMID_SPACING);
+    let cells_x0 = (ox - 16 - 64).div_euclid(PYRAMID_SPACING);
+    let cells_x1 = (ox + 16 + 16 + 64).div_euclid(PYRAMID_SPACING);
+    let cells_z0 = (oz - 16 - 64).div_euclid(PYRAMID_SPACING);
+    let cells_z1 = (oz + 16 + 16 + 64).div_euclid(PYRAMID_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_33);
             if h % 100 >= 55 {
                 continue;
             }
-            let cx = cell_x * PYRAMID_SPACING + 64 + ((h >> 8) % 256) as i32;
-            let cz = cell_z * PYRAMID_SPACING + 64 + ((h >> 20) % 256) as i32;
+            let ax = cell_x * PYRAMID_SPACING + 64 + ((h >> 8) % 256) as i32;
+            let az = cell_z * PYRAMID_SPACING + 64 + ((h >> 20) % 256) as i32;
+            let Some((cx, cz, gy, _)) =
+                find_structure_site(terrain, ax, az, 64, 8, |x, z, gy, biome| {
+                    if !(WATER_LEVEL + 2..=100).contains(&gy) || biome != Biome::Desert {
+                        return false;
+                    }
+                    [(8, 8), (8, -8), (-8, 8), (-8, -8)]
+                        .iter()
+                        .all(|&(dx, dz)| (terrain.height_at(x + dx, z + dz) - gy).abs() <= 6)
+                })
+            else {
+                continue;
+            };
             if !overlaps(cx, cz, 12) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 100 {
-                continue;
-            }
-            if terrain.biome_at(cx, cz, gy) != Biome::Desert {
                 continue;
             }
             let mut b = Build {
@@ -311,29 +407,30 @@ pub fn generate_overworld(
     }
 
     // --- Jungle temples -------------------------------------------------------------
-    let cells_x0 = (ox - 12).div_euclid(JUNGLE_TEMPLE_SPACING);
-    let cells_x1 = (ox + 16 + 12).div_euclid(JUNGLE_TEMPLE_SPACING);
-    let cells_z0 = (oz - 12).div_euclid(JUNGLE_TEMPLE_SPACING);
-    let cells_z1 = (oz + 16 + 12).div_euclid(JUNGLE_TEMPLE_SPACING);
+    let cells_x0 = (ox - 12 - 56).div_euclid(JUNGLE_TEMPLE_SPACING);
+    let cells_x1 = (ox + 16 + 12 + 56).div_euclid(JUNGLE_TEMPLE_SPACING);
+    let cells_z0 = (oz - 12 - 56).div_euclid(JUNGLE_TEMPLE_SPACING);
+    let cells_z1 = (oz + 16 + 12 + 56).div_euclid(JUNGLE_TEMPLE_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_77);
             if h % 100 >= 52 {
                 continue;
             }
-            let cx = cell_x * JUNGLE_TEMPLE_SPACING + 48 + ((h >> 8) % 224) as i32;
-            let cz = cell_z * JUNGLE_TEMPLE_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let ax = cell_x * JUNGLE_TEMPLE_SPACING + 48 + ((h >> 8) % 224) as i32;
+            let az = cell_z * JUNGLE_TEMPLE_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let Some((cx, cz, gy, _)) =
+                find_structure_site(terrain, ax, az, 56, 8, |_, _, gy, biome| {
+                    (WATER_LEVEL + 2..=100).contains(&gy)
+                        && matches!(
+                            biome,
+                            Biome::Jungle | Biome::BambooJungle | Biome::SparseJungle
+                        )
+                })
+            else {
+                continue;
+            };
             if !overlaps(cx, cz, 11) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 100 {
-                continue;
-            }
-            if !matches!(
-                terrain.biome_at(cx, cz, gy),
-                Biome::Jungle | Biome::BambooJungle | Biome::SparseJungle
-            ) {
                 continue;
             }
             let mut b = Build {
@@ -348,26 +445,26 @@ pub fn generate_overworld(
     }
 
     // --- Witch huts -----------------------------------------------------------------
-    let cells_x0 = (ox - 12).div_euclid(WITCH_HUT_SPACING);
-    let cells_x1 = (ox + 16 + 12).div_euclid(WITCH_HUT_SPACING);
-    let cells_z0 = (oz - 12).div_euclid(WITCH_HUT_SPACING);
-    let cells_z1 = (oz + 16 + 12).div_euclid(WITCH_HUT_SPACING);
+    let cells_x0 = (ox - 12 - 56).div_euclid(WITCH_HUT_SPACING);
+    let cells_x1 = (ox + 16 + 12 + 56).div_euclid(WITCH_HUT_SPACING);
+    let cells_z0 = (oz - 12 - 56).div_euclid(WITCH_HUT_SPACING);
+    let cells_z1 = (oz + 16 + 12 + 56).div_euclid(WITCH_HUT_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_88);
             if h % 100 >= 55 {
                 continue;
             }
-            let cx = cell_x * WITCH_HUT_SPACING + 48 + ((h >> 8) % 224) as i32;
-            let cz = cell_z * WITCH_HUT_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let ax = cell_x * WITCH_HUT_SPACING + 48 + ((h >> 8) % 224) as i32;
+            let az = cell_z * WITCH_HUT_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let Some((cx, cz, gy, _)) =
+                find_structure_site(terrain, ax, az, 56, 8, |_, _, gy, biome| {
+                    biome == Biome::Swamp && (WATER_LEVEL - 1..=100).contains(&gy)
+                })
+            else {
+                continue;
+            };
             if !overlaps(cx, cz, 9) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy < WATER_LEVEL - 1 || gy > 100 {
-                continue;
-            }
-            if terrain.biome_at(cx, cz, gy) != Biome::Swamp {
                 continue;
             }
             let mut b = Build {
@@ -382,29 +479,30 @@ pub fn generate_overworld(
     }
 
     // --- Igloos ---------------------------------------------------------------------
-    let cells_x0 = (ox - 10).div_euclid(IGLOO_SPACING);
-    let cells_x1 = (ox + 16 + 10).div_euclid(IGLOO_SPACING);
-    let cells_z0 = (oz - 10).div_euclid(IGLOO_SPACING);
-    let cells_z1 = (oz + 16 + 10).div_euclid(IGLOO_SPACING);
+    let cells_x0 = (ox - 10 - 56).div_euclid(IGLOO_SPACING);
+    let cells_x1 = (ox + 16 + 10 + 56).div_euclid(IGLOO_SPACING);
+    let cells_z0 = (oz - 10 - 56).div_euclid(IGLOO_SPACING);
+    let cells_z1 = (oz + 16 + 10 + 56).div_euclid(IGLOO_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_99);
             if h % 100 >= 58 {
                 continue;
             }
-            let cx = cell_x * IGLOO_SPACING + 48 + ((h >> 8) % 224) as i32;
-            let cz = cell_z * IGLOO_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let ax = cell_x * IGLOO_SPACING + 48 + ((h >> 8) % 224) as i32;
+            let az = cell_z * IGLOO_SPACING + 48 + ((h >> 20) % 224) as i32;
+            let Some((cx, cz, gy, _)) =
+                find_structure_site(terrain, ax, az, 56, 8, |_, _, gy, biome| {
+                    (WATER_LEVEL + 2..=100).contains(&gy)
+                        && matches!(
+                            biome,
+                            Biome::SnowyPlains | Biome::SnowyTaiga | Biome::FrozenRiver
+                        )
+                })
+            else {
+                continue;
+            };
             if !overlaps(cx, cz, 9) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 100 {
-                continue;
-            }
-            if !matches!(
-                terrain.biome_at(cx, cz, gy),
-                Biome::SnowyPlains | Biome::SnowyTaiga | Biome::FrozenRiver
-            ) {
                 continue;
             }
             let mut b = Build {
@@ -525,29 +623,27 @@ pub fn generate_overworld(
     }
 
     // --- Woodland mansions ----------------------------------------------------------
-    let cells_x0 = (ox - 20).div_euclid(MANSION_SPACING);
-    let cells_x1 = (ox + 16 + 20).div_euclid(MANSION_SPACING);
-    let cells_z0 = (oz - 20).div_euclid(MANSION_SPACING);
-    let cells_z1 = (oz + 16 + 20).div_euclid(MANSION_SPACING);
+    let cells_x0 = (ox - 20 - 64).div_euclid(MANSION_SPACING);
+    let cells_x1 = (ox + 16 + 20 + 64).div_euclid(MANSION_SPACING);
+    let cells_z0 = (oz - 20 - 64).div_euclid(MANSION_SPACING);
+    let cells_z1 = (oz + 16 + 20 + 64).div_euclid(MANSION_SPACING);
     for cell_x in cells_x0..=cells_x1 {
         for cell_z in cells_z0..=cells_z1 {
             let h = cell_hash(seed, cell_x, cell_z, 0x51_dd);
             if h % 100 >= 55 {
                 continue;
             }
-            let cx = cell_x * MANSION_SPACING + 96 + ((h >> 8) % 256) as i32;
-            let cz = cell_z * MANSION_SPACING + 96 + ((h >> 20) % 256) as i32;
+            let ax = cell_x * MANSION_SPACING + 96 + ((h >> 8) % 256) as i32;
+            let az = cell_z * MANSION_SPACING + 96 + ((h >> 20) % 256) as i32;
+            let Some((cx, cz, gy, _)) =
+                find_structure_site(terrain, ax, az, 64, 8, |_, _, gy, biome| {
+                    (WATER_LEVEL + 2..=100).contains(&gy)
+                        && matches!(biome, Biome::Forest | Biome::BirchForest | Biome::Taiga)
+                })
+            else {
+                continue;
+            };
             if !overlaps(cx, cz, 18) {
-                continue;
-            }
-            let gy = terrain.height_at(cx, cz);
-            if gy <= WATER_LEVEL + 1 || gy > 100 {
-                continue;
-            }
-            if !matches!(
-                terrain.biome_at(cx, cz, gy),
-                Biome::Forest | Biome::BirchForest | Biome::Taiga
-            ) {
                 continue;
             }
             let mut b = Build {
@@ -588,38 +684,6 @@ pub fn generate_overworld(
         }
     }
 
-    // --- Amethyst geodes ------------------------------------------------------------
-    let cells_x0 = (ox - 8).div_euclid(GEODE_SPACING);
-    let cells_x1 = (ox + 16 + 8).div_euclid(GEODE_SPACING);
-    let cells_z0 = (oz - 8).div_euclid(GEODE_SPACING);
-    let cells_z1 = (oz + 16 + 8).div_euclid(GEODE_SPACING);
-    for cell_x in cells_x0..=cells_x1 {
-        for cell_z in cells_z0..=cells_z1 {
-            let h = cell_hash(seed, cell_x, cell_z, 0x51_ef);
-            if h % 100 >= 28 {
-                continue;
-            }
-            let cx = cell_x * GEODE_SPACING + 40 + ((h >> 8) % 80) as i32;
-            let cz = cell_z * GEODE_SPACING + 40 + ((h >> 20) % 80) as i32;
-            if !overlaps(cx, cz, 8) {
-                continue;
-            }
-            let gy = -46 + ((h >> 32) % 40) as i32;
-            let surface = terrain.height_at(cx, cz);
-            if gy + 8 >= surface || gy <= -58 {
-                continue;
-            }
-            let mut b = Build {
-                cx,
-                cz,
-                gy,
-                emit,
-                add_be,
-            };
-            build_geode(&mut b);
-        }
-    }
-
     // --- Fossils --------------------------------------------------------------------
     let cells_x0 = (ox - 7).div_euclid(FOSSIL_SPACING);
     let cells_x1 = (ox + 16 + 7).div_euclid(FOSSIL_SPACING);
@@ -653,65 +717,137 @@ pub fn generate_overworld(
     }
 }
 
-fn build_village(b: &mut Build, biome: Biome) {
-    let path = if biome == Biome::Desert { "sandstone" } else { "dirt_path" };
-    let wall = if biome == Biome::Desert { "sandstone" } else { "oak_planks" };
-    let log = if biome == Biome::Desert { "cut_sandstone" } else { "oak_log" };
-    let roof = if biome == Biome::Desert { "sandstone" } else { "spruce_planks" };
-    let houses = [(-12, -8), (8, -10), (-3, 10)];
-    for (hx, hz) in houses {
-        // Foundation footprint (7x7) under the house.
-        b.fill(hx - 3, hx + 3, 0, 0, hz - 3, hz + 3, "cobblestone");
-        // Floor.
-        b.fill(hx - 3, hx + 3, 1, 1, hz - 3, hz + 3, wall);
-        // Interior clearance.
-        b.clear_box(hx - 2, hx + 2, 2, 4, hz - 2, hz + 2);
-        // Walls and corners.
-        for y in 2..=4 {
-            for x in (hx - 3)..=(hx + 3) {
-                for z in (hz - 3)..=(hz + 3) {
-                    let edge = x == hx - 3 || x == hx + 3 || z == hz - 3 || z == hz + 3;
-                    if !edge {
-                        continue;
-                    }
-                    let corner = (x == hx - 3 || x == hx + 3) && (z == hz - 3 || z == hz + 3);
-                    if corner {
-                        b.set(x, y, z, log);
-                    } else if y == 3 && (x == hx || z == hz) && (x - hx + z - hz).abs() % 2 == 0 {
-                        b.set(x, y, z, "glass_pane");
-                    } else {
-                        b.set(x, y, z, wall);
-                    }
+/// One village house: 7x7 plank house with log corners, glass-pane windows, a doorway
+/// facing `door` (`(dx, dz)` along one axis), a stepped roof and a loot chest. The plot is
+/// levelled and given a deep cobblestone foundation so it sits cleanly on sloped ground.
+fn village_house(
+    b: &mut Build,
+    hx: i32,
+    hz: i32,
+    door: (i32, i32),
+    wall: &str,
+    log: &str,
+    roof: &str,
+) {
+    b.clear_box(hx - 4, hx + 4, 1, 8, hz - 4, hz + 4);
+    b.fill(hx - 3, hx + 3, -5, 0, hz - 3, hz + 3, "cobblestone");
+    // Floor.
+    b.fill(hx - 3, hx + 3, 1, 1, hz - 3, hz + 3, wall);
+    // Walls, corners and windows.
+    for y in 2..=4 {
+        for x in (hx - 3)..=(hx + 3) {
+            for z in (hz - 3)..=(hz + 3) {
+                let edge = x == hx - 3 || x == hx + 3 || z == hz - 3 || z == hz + 3;
+                if !edge {
+                    continue;
+                }
+                let corner = (x == hx - 3 || x == hx + 3) && (z == hz - 3 || z == hz + 3);
+                if corner {
+                    b.set(x, y, z, log);
+                } else if y == 3 && (x == hx || z == hz) {
+                    b.set(x, y, z, "glass_pane");
+                } else {
+                    b.set(x, y, z, wall);
                 }
             }
         }
-        // Doorway on the +z wall.
-        b.clear(hx, 2, hz + 3);
-        b.clear(hx, 3, hz + 3);
-        // Roof.
-        b.fill(hx - 4, hx + 4, 5, 5, hz - 4, hz + 4, roof);
-        b.fill(hx - 2, hx + 2, 6, 6, hz - 2, hz + 2, roof);
-        // Chest inside every house with modest village loot.
-        b.chest(
-            hx + 2,
-            2,
-            hz - 2,
-            &[("bread", 2), ("apple", 2), ("oak_planks", 4), ("iron_ingot", 1)],
-        );
-        // A short path leading toward the village centre.
-        let steps = 4;
-        for i in 1..=steps {
-            let px = hx - (hx.signum()) * 0;
-            let pz = hz + if hz > 0 { -3 - i } else { 3 + i };
-            b.set(px, 1, pz, path);
+    }
+    // Two-block doorway on the side facing `door`.
+    let (ddx, ddz) = door;
+    for dy in 2..=3 {
+        if ddx != 0 {
+            b.clear(hx + ddx * 3, dy, hz);
+        } else {
+            b.clear(hx, dy, hz + ddz * 3);
         }
     }
-    // Farm plot with irrigated wheat.
-    let (fx, fz) = (11, 9);
-    b.fill(fx - 2, fx + 2, 0, 0, fz - 2, fz + 2, "dirt");
-    for x in (fx - 2)..=(fx + 2) {
-        for z in (fz - 2)..=(fz + 2) {
-            if x == fx && z == fz {
+    // Stepped roof.
+    b.fill(hx - 4, hx + 4, 5, 5, hz - 4, hz + 4, roof);
+    b.fill(hx - 2, hx + 2, 6, 6, hz - 2, hz + 2, roof);
+    // Chest against the back wall with modest village loot.
+    b.chest(
+        hx - ddx * 2,
+        2,
+        hz - ddz * 2,
+        &[("bread", 2), ("apple", 2), ("oak_planks", 4), ("iron_ingot", 1)],
+    );
+}
+
+/// Places one path block (with dirt below it when it would otherwise hang over a dip).
+fn village_path(b: &mut Build, x: i32, z: i32, path: &str) {
+    b.set(x, 0, z, "dirt");
+    b.set(x, 1, z, path);
+}
+
+/// Lays an L-shaped path from `(x0, z0)` to the edge of the central plaza (`|x|, |z| <= 3`).
+fn village_path_to_plaza(b: &mut Build, x0: i32, z0: i32, path: &str) {
+    let (mut x, mut z) = (x0, z0);
+    while x.abs() > 3 {
+        village_path(b, x, z, path);
+        x -= x.signum();
+    }
+    while z.abs() > 3 {
+        village_path(b, x, z, path);
+        z -= z.signum();
+    }
+}
+
+fn build_village(b: &mut Build, biome: Biome) {
+    let desert = biome == Biome::Desert;
+    let path = if desert { "sandstone" } else { "dirt_path" };
+    let wall = if desert { "sandstone" } else { "oak_planks" };
+    let log = if desert { "cut_sandstone" } else { "oak_log" };
+    let roof = if desert { "sandstone" } else { "spruce_planks" };
+
+    // Houses around the plaza, each doorway facing the centre.
+    let houses = [
+        (-12, -7, (1, 0)),
+        (8, -7, (-1, 0)),
+        (-12, 8, (1, 0)),
+        (8, 8, (-1, 0)),
+        (-2, -17, (0, 1)),
+    ];
+    for (hx, hz, door) in houses {
+        village_house(b, hx, hz, door, wall, log, roof);
+    }
+
+    // Central plaza with a cobblestone meeting floor and a roofed well.
+    b.clear_box(-3, 3, 1, 9, -3, 3);
+    b.fill(-3, 3, 0, 0, -3, 3, "dirt");
+    b.fill(-3, 3, 1, 1, -3, 3, "cobblestone");
+    b.fill(-1, 1, 2, 2, -1, 1, "cobblestone");
+    b.set(0, 2, 0, "water");
+    for (px, pz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        for y in 3..=4 {
+            b.set(px, y, pz, "oak_fence");
+        }
+    }
+    b.fill(-2, 2, 5, 5, -2, 2, roof);
+
+    // Paths from every doorway and from the farm to the plaza.
+    for (hx, hz, (ddx, ddz)) in houses {
+        village_path_to_plaza(b, hx + ddx * 4, hz + ddz * 4, path);
+    }
+    village_path_to_plaza(b, 16, 0, path);
+
+    // Lamp posts on the plaza corners.
+    for (px, pz) in [(-3, -3), (3, -3), (-3, 3), (3, 3)] {
+        for y in 1..=3 {
+            b.set(px, y, pz, "oak_fence");
+        }
+        b.set(px, 4, pz, "lantern");
+    }
+
+    // Irrigated wheat farm east of the plaza (7x7 log border, water in the middle).
+    let (fx, fz) = (19, 0);
+    b.clear_box(fx - 3, fx + 3, 1, 4, fz - 3, fz + 3);
+    b.fill(fx - 3, fx + 3, 0, 0, fz - 3, fz + 3, "dirt");
+    for x in (fx - 3)..=(fx + 3) {
+        for z in (fz - 3)..=(fz + 3) {
+            let edge = x == fx - 3 || x == fx + 3 || z == fz - 3 || z == fz + 3;
+            if edge {
+                b.set(x, 1, z, "oak_log");
+            } else if x == fx && z == fz {
                 b.set(x, 1, z, "water");
             } else {
                 b.set(x, 1, z, "farmland");
@@ -719,8 +855,18 @@ fn build_village(b: &mut Build, biome: Biome) {
             }
         }
     }
-    // Central meeting point path.
-    b.fill(-2, 2, 1, 1, -2, 2, path);
+    for (px, pz) in [
+        (fx - 3, fz - 3),
+        (fx + 3, fz - 3),
+        (fx - 3, fz + 3),
+        (fx + 3, fz + 3),
+    ] {
+        b.set(px, 2, pz, "oak_log");
+        b.set(px, 3, pz, "oak_log");
+    }
+    // Hay bales beside the farm.
+    b.set(fx - 4, 1, fz + 2, "hay_block");
+    b.set(fx - 4, 2, fz + 2, "hay_block");
 }
 
 fn build_ruined_portal(b: &mut Build, roll: u32) {
@@ -1222,6 +1368,7 @@ fn build_trial_chamber(b: &mut Build) {
     b.chest(4, 1, 3, &[("emerald", 2), ("gold_ingot", 2), ("bread", 3)]);
 }
 
+#[allow(dead_code)]
 fn build_geode(b: &mut Build) {
     // Layered amethyst geode: smooth basalt shell, calcite, amethyst, budding core.
     for dy in -5..=5 {
@@ -1264,6 +1411,30 @@ fn build_fossil(b: &mut Build) {
     b.set(-2, -1, 1, "coal_ore");
 }
 
+/// Median nether floor height around `(cx, cz)` (sampled on a 5x5 grid with `step` spacing),
+/// lifted by `lift` blocks and clamped so nether structures sit on the local terrain in the
+/// open cavern instead of being buried inside netherrack.
+fn nether_base_y(
+    generator: &NetherGenerator,
+    cx: i32,
+    cz: i32,
+    step: i32,
+    lift: i32,
+    max_y: i32,
+) -> i32 {
+    let mut heights = Vec::new();
+    for dz in -2..=2 {
+        for dx in -2..=2 {
+            if let Some(h) = generator.surface_height(cx + dx * step, cz + dz * step) {
+                heights.push(h);
+            }
+        }
+    }
+    heights.sort_unstable();
+    let median = heights.get(heights.len() / 2).copied().unwrap_or(33);
+    (median + lift).clamp(34, max_y)
+}
+
 /// Emits a nether bastion remnant intersecting the nether chunk at `pos`.
 pub fn generate_nether_bastion(info: &DimensionInfo, pos: ChunkPos, seed: i64, chunk: &mut Chunk) {
     let (ox, oz) = pos.block_origin();
@@ -1300,13 +1471,32 @@ pub fn generate_nether_bastion(info: &DimensionInfo, pos: ChunkPos, seed: i64, c
                         pending_bes.push(be);
                     }
                 };
+                let generator = NetherGenerator::new(seed);
+                let gy = nether_base_y(&generator, cx, cz, 5, 1, 58);
                 let mut b = Build {
                     cx,
                     cz,
-                    gy: 33,
+                    gy,
                     emit: &mut emit,
                     add_be: &mut add_be,
                 };
+                // Carve a pocket so the keep stands in open air, and run blackstone piers
+                // down from the platform into the surrounding terrain.
+                b.clear_box(-9, 9, 1, 10, -9, 9);
+                for (px, pz) in [
+                    (-7, -7),
+                    (7, -7),
+                    (-7, 7),
+                    (7, 7),
+                    (-7, 0),
+                    (7, 0),
+                    (0, -7),
+                    (0, 7),
+                ] {
+                    for dy in -1..=-6 {
+                        b.set(px, dy, pz, "blackstone");
+                    }
+                }
                 // Platform and outer blackstone walls.
                 b.fill(-7, 7, 0, 0, -7, 7, "blackstone");
                 b.fill(-6, 6, 0, 0, -6, 6, "polished_blackstone");
@@ -1499,7 +1689,8 @@ pub fn generate_nether_fortress(info: &DimensionInfo, pos: ChunkPos, seed: i64, 
             if !(cx + 14 >= ox && cx - 14 < ox + 16 && cz + 8 >= oz && cz - 8 < oz + 16) {
                 continue;
             }
-            let gy = 33;
+            let generator = NetherGenerator::new(seed);
+            let gy = nether_base_y(&generator, cx, cz, 4, 2, 56);
             let mut writes: Vec<(i32, i32, i32, u16)> = Vec::new();
             let mut pending_bes: Vec<BlockEntity> = Vec::new();
             {
@@ -1525,6 +1716,13 @@ pub fn generate_nether_fortress(info: &DimensionInfo, pos: ChunkPos, seed: i64, 
                     emit: &mut emit,
                     add_be: &mut add_be,
                 };
+                // Clear the space around the bridge and towers and add brick piers below.
+                b.clear_box(-13, 13, 1, 9, -5, 5);
+                for (px, pz) in [(-12, -3), (-12, 3), (12, -3), (12, 3), (-5, 0), (5, 0)] {
+                    for dy in -1..=-7 {
+                        b.set(px, dy, pz, "nether_bricks");
+                    }
+                }
                 // Bridge corridor along X.
                 b.fill(-10, 10, 0, 0, -1, 1, "nether_bricks");
                 for y in 1..=2 {
@@ -1583,28 +1781,7 @@ mod tests {
         let terrain = NoiseTerrain::new(seed);
         for cx in -2..=2 {
             for cz in -2..=2 {
-                let h = cell_hash(seed, cx, cz, 0x51_11);
-                if h % 100 >= 45 {
-                    continue;
-                }
-                let x = cx * VILLAGE_SPACING + 64 + ((h >> 8) % 384) as i32;
-                let z = cz * VILLAGE_SPACING + 64 + ((h >> 20) % 384) as i32;
-                let gy = terrain.height_at(x, z);
-                if gy <= WATER_LEVEL + 1 || gy > 100 {
-                    continue;
-                }
-                let biome = terrain.biome_at(x, z, gy);
-                if matches!(
-                    biome,
-                    Biome::Plains
-                        | Biome::Forest
-                        | Biome::Savanna
-                        | Biome::Desert
-                        | Biome::Taiga
-                        | Biome::BirchForest
-                        | Biome::SnowyPlains
-                        | Biome::SunflowerPlains
-                ) {
+                if let Some((x, z, _, _)) = village_site(&terrain, cx, cz) {
                     return Some((x, z));
                 }
             }
@@ -1809,7 +1986,7 @@ mod tests {
                 let (ox, oz) = chunk.pos.block_origin();
                 for x in 0..16 {
                     for z in 0..16 {
-                        for y in 33..=40 {
+                        for y in 24..=80 {
                             let name = data::block_name(chunk.get_block(&info, ox + x, y, oz + z));
                             if name == "nether_bricks" || name == "nether_brick_fence" {
                                 bricks += 1;
@@ -1971,7 +2148,7 @@ mod tests {
                 let (ox, oz) = chunk.pos.block_origin();
                 for x in 0..16 {
                     for z in 0..16 {
-                        for y in 33..=42 {
+                        for y in 24..=80 {
                             let name = data::block_name(chunk.get_block(&nether_info, ox + x, y, oz + z));
                             match name {
                                 "blackstone" | "polished_blackstone" | "polished_blackstone_bricks"
@@ -2124,4 +2301,5 @@ mod tests {
         }
         assert!(planks > 20 && rails > 5, "mineshaft not generated through noise chunks: planks={planks} rails={rails}");
     }
+
 }

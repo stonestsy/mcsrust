@@ -1026,9 +1026,9 @@ mod tests {
             p.portal_ticks = 0;
         }
         tick_portals(&mut game);
+        let (sx, sy, sz) = game.world.arrival_position(ow);
         let p = game.players.get(&uuid).unwrap();
         assert_eq!(p.dim, ow, "the End exit portal returns to the overworld");
-        let (sx, sy, sz) = game.world.arrival_position(ow);
         assert!((p.x - sx).abs() < 0.01 && (p.y - sy).abs() < 0.01 && (p.z - sz).abs() < 0.01);
         drop(game);
         let _ = std::fs::remove_dir_all(&dir);

@@ -40,6 +40,114 @@ pub const USE_ITEM_ON: i32 = 0x42;
 pub const USE_ITEM: i32 = 0x43;
 pub const NAME_ITEM: i32 = 0x30;
 pub const ENCHANT_ITEM: i32 = 0x11;
+pub const UPDATE_SIGN: i32 = 0x3d;
+pub const SELECT_TRADE: i32 = 0x33;
+pub const SET_BEACON_EFFECT: i32 = 0x34;
+pub const VEHICLE_MOVE: i32 = 0x22;
+pub const STEER_BOAT: i32 = 0x23;
+
+/// `select_trade` (0x33): the player selected an offer in a merchant window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectTrade {
+    pub slot: i32,
+}
+
+impl Serverbound for SelectTrade {
+    const ID: i32 = SELECT_TRADE;
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(SelectTrade {
+            slot: r.read_varint()?,
+        })
+    }
+}
+
+/// `set_beacon_effect` (0x34): the player confirmed the beacon effect selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetBeaconEffect {
+    pub primary_effect: Option<i32>,
+    pub secondary_effect: Option<i32>,
+}
+
+impl Serverbound for SetBeaconEffect {
+    const ID: i32 = SET_BEACON_EFFECT;
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let primary_effect = r.read_option(|r| r.read_varint())?;
+        let secondary_effect = r.read_option(|r| r.read_varint())?;
+        Ok(SetBeaconEffect {
+            primary_effect,
+            secondary_effect,
+        })
+    }
+}
+
+/// `vehicle_move` (0x22): the riding player's position/rotation while controlling a vehicle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleMove {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+impl Serverbound for VehicleMove {
+    const ID: i32 = VEHICLE_MOVE;
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(VehicleMove {
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+            yaw: r.read_f32()?,
+            pitch: r.read_f32()?,
+            on_ground: r.read_bool()?,
+        })
+    }
+}
+
+/// `steer_boat` (0x23): the client's left/right paddle state while rowing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SteerBoat {
+    pub left_paddle: bool,
+    pub right_paddle: bool,
+}
+
+impl Serverbound for SteerBoat {
+    const ID: i32 = STEER_BOAT;
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(SteerBoat {
+            left_paddle: r.read_bool()?,
+            right_paddle: r.read_bool()?,
+        })
+    }
+}
+
+/// `update_sign` (0x3d): the player finished editing one side of a sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSign {
+    pub location: BlockPos,
+    pub is_front: bool,
+    pub lines: [String; 4],
+}
+
+impl Serverbound for UpdateSign {
+    const ID: i32 = UPDATE_SIGN;
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let location = r.read_pos()?;
+        let is_front = r.read_bool()?;
+        let lines = [
+            r.read_string()?,
+            r.read_string()?,
+            r.read_string()?,
+            r.read_string()?,
+        ];
+        Ok(UpdateSign {
+            location,
+            is_front,
+            lines,
+        })
+    }
+}
 
 /// `enchant_item` (0x11): the player picked one of the three enchanting table offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +188,12 @@ pub struct ItemStack {
     pub potion_color: Option<i32>,
     /// Server-side potion kind index (0 = not a potion); used for brewing and NBT persistence.
     pub potion_kind: u16,
+    /// Lore lines shown below the item name (component `lore`).
+    pub lore: Vec<String>,
+    /// Leather armor dye color RGB (component `dyed_color`).
+    pub dyed_color: Option<i32>,
+    /// Unbreakable flag (component `unbreakable`).
+    pub unbreakable: bool,
 }
 
 impl ItemStack {
@@ -93,6 +207,9 @@ impl ItemStack {
         potion_effects: Vec::new(),
         potion_color: None,
         potion_kind: 0,
+        lore: Vec::new(),
+        dyed_color: None,
+        unbreakable: false,
     };
 
     pub fn new(item_id: i32, count: i32) -> Self {
@@ -117,6 +234,9 @@ impl ItemStack {
             && self.potion_effects == other.potion_effects
             && self.potion_color == other.potion_color
             && self.potion_kind == other.potion_kind
+            && self.lore == other.lore
+            && self.dyed_color == other.dyed_color
+            && self.unbreakable == other.unbreakable
     }
 
     pub fn with_damage(mut self, damage: i32) -> Self {
@@ -145,6 +265,21 @@ impl ItemStack {
         self
     }
 
+    pub fn with_lore(mut self, lines: Vec<String>) -> Self {
+        self.lore = lines;
+        self
+    }
+
+    pub fn with_dyed_color(mut self, color: i32) -> Self {
+        self.dyed_color = Some(color & 0x00ff_ffff);
+        self
+    }
+
+    pub fn with_unbreakable(mut self, unbreakable: bool) -> Self {
+        self.unbreakable = unbreakable;
+        self
+    }
+
     pub fn has_components(&self) -> bool {
         self.damage != 0
             || self.custom_name.is_some()
@@ -152,6 +287,9 @@ impl ItemStack {
             || self.repair_cost != 0
             || !self.potion_effects.is_empty()
             || self.potion_color.is_some()
+            || !self.lore.is_empty()
+            || self.dyed_color.is_some()
+            || self.unbreakable
     }
 
     /// Encodes the stack for 26.1 including supported data components.
@@ -178,11 +316,37 @@ impl ItemStack {
         if !self.potion_effects.is_empty() || self.potion_color.is_some() {
             added += 1;
         }
+        if self.unbreakable {
+            added += 1;
+        }
+        if !self.lore.is_empty() {
+            added += 1;
+        }
+        if self.dyed_color.is_some() {
+            added += 1;
+        }
         w.write_varint(added);
         w.write_varint(0); // removed components
         if self.damage != 0 {
             w.write_varint(3); // damage
             w.write_varint(self.damage);
+        }
+        if self.unbreakable {
+            w.write_varint(4); // unbreakable (void)
+        }
+        if !self.lore.is_empty() {
+            w.write_varint(11); // lore (list of anonymous NBT text components)
+            w.write_varint(self.lore.len() as i32);
+            for line in &self.lore {
+                let nbt = mcs_nbt::Tag::String(line.clone())
+                    .to_anon_bytes()
+                    .unwrap_or_default();
+                w.write_fixed(&nbt);
+            }
+        }
+        if let Some(color) = self.dyed_color {
+            w.write_varint(44); // dyed_color
+            w.write_i32(color);
         }
         if let Some(name) = &self.custom_name {
             w.write_varint(6); // custom_name (anonymous NBT text component)
@@ -1052,5 +1216,59 @@ mod tests {
         assert_eq!(msg.message, "hello");
         assert!(msg.signature.is_none());
         assert_eq!(msg.offset, 0);
+    }
+
+    #[test]
+    fn decodes_vehicle_trade_and_beacon_packets() {
+        let mut w = Writer::new();
+        w.write_f64(1.5);
+        w.write_f64(-60.0);
+        w.write_f64(2.5);
+        w.write_f32(45.0);
+        w.write_f32(0.0);
+        w.write_bool(true);
+        let bytes = w.into_bytes();
+        let mv = VehicleMove::read(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!((mv.x, mv.y, mv.z), (1.5, -60.0, 2.5));
+        assert!(mv.on_ground);
+
+        let body = encode(SelectTrade { slot: 2 }, |w, _| w.write_varint(2));
+        assert_eq!(SelectTrade::read(&mut Reader::new(&body)).unwrap().slot, 2);
+
+        let mut w = Writer::new();
+        w.write_bool(true);
+        w.write_varint(4);
+        w.write_bool(false);
+        let bytes = w.into_bytes();
+        let beacon = SetBeaconEffect::read(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(beacon.primary_effect, Some(4));
+        assert_eq!(beacon.secondary_effect, None);
+
+        let mut w = Writer::new();
+        w.write_bool(true);
+        w.write_bool(false);
+        let bytes = w.into_bytes();
+        let steer = SteerBoat::read(&mut Reader::new(&bytes)).unwrap();
+        assert!(steer.left_paddle && !steer.right_paddle);
+    }
+
+    #[test]
+    fn encodes_extra_item_components() {
+        let stack = ItemStack::new(5, 1)
+            .with_lore(vec!["first".into(), "second".into()])
+            .with_dyed_color(0x112233)
+            .with_unbreakable(true);
+        let mut w = Writer::new();
+        stack.write(&mut w);
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_varint().unwrap(), 5);
+        assert_eq!(r.read_varint().unwrap(), 3, "three added components");
+        assert_eq!(r.read_varint().unwrap(), 0, "no removed components");
+        assert_eq!(r.read_varint().unwrap(), 4, "unbreakable");
+        assert_eq!(r.read_varint().unwrap(), 11, "lore");
+        assert_eq!(r.read_varint().unwrap(), 2, "two lore lines");
+        assert!(!r.is_empty());
     }
 }

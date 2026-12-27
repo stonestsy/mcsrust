@@ -17,6 +17,7 @@ pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod containers;
+pub mod dispenser;
 pub mod effects;
 pub mod enchanting;
 pub mod fluids;
@@ -24,15 +25,24 @@ pub mod furnace;
 pub mod game;
 pub mod hopper;
 pub mod item_entities;
+pub mod item_frames;
+pub mod merchant;
 pub mod mobs;
+pub mod paintings;
 pub mod portals;
 pub mod potions;
 pub mod projectiles;
+pub mod query;
 pub mod recipes;
+pub mod rcon;
 pub mod redstone;
+pub mod signs;
 pub mod survival;
 pub mod text;
 pub mod ticking;
+pub mod vehicles;
+pub mod velocity;
+pub mod workstations;
 
 pub use config::Config;
 pub use game::Server;
@@ -73,6 +83,22 @@ pub async fn run(server: std::sync::Arc<Server>) -> Result<(), String> {
         .map_err(|e| format!("failed to bind {addr}: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     tracing::info!(address = %local, "listening");
+
+    if server.config.rcon_enabled {
+        let rcon_server = server.clone();
+        tokio::spawn(async move {
+            rcon::run_rcon(rcon_server).await;
+        });
+    }
+
+    if server.config.query_enabled {
+        let query_server = server.clone();
+        tokio::spawn(async move {
+            if let Err(e) = query::run_query(query_server).await {
+                tracing::warn!(error = %e, "query listener failed");
+            }
+        });
+    }
 
     let mut shutdown_rx = server.shutdown_tx.subscribe();
 

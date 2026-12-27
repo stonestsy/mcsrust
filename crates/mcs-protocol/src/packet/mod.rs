@@ -213,7 +213,35 @@ pub mod login {
 
         pub const LOGIN_START: i32 = 0x00;
         pub const ENCRYPTION_BEGIN: i32 = 0x01;
+        pub const LOGIN_PLUGIN_RESPONSE: i32 = 0x02;
         pub const LOGIN_ACKNOWLEDGED: i32 = 0x03;
+
+        /// `login_plugin_response` (0x02): a proxy's answer to a login plugin request.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct LoginPluginResponse {
+            pub message_id: i32,
+            /// Whether the client understood the request; when false there is no payload.
+            pub successful: bool,
+            pub data: Option<Vec<u8>>,
+        }
+
+        impl Serverbound for LoginPluginResponse {
+            const ID: i32 = LOGIN_PLUGIN_RESPONSE;
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                let message_id = r.read_varint()?;
+                let successful = r.read_bool()?;
+                let data = if successful {
+                    Some(r.take_rest().to_vec())
+                } else {
+                    None
+                };
+                Ok(LoginPluginResponse {
+                    message_id,
+                    successful,
+                    data,
+                })
+            }
+        }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct LoginStart {
@@ -268,6 +296,24 @@ pub mod login {
         pub const ENCRYPTION_BEGIN: i32 = 0x01;
         pub const SUCCESS: i32 = 0x02;
         pub const COMPRESS: i32 = 0x03;
+        pub const LOGIN_PLUGIN_REQUEST: i32 = 0x04;
+
+        /// `login_plugin_request` (0x04): asks a proxy for login forwarding data.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct LoginPluginRequest {
+            pub message_id: i32,
+            pub channel: String,
+            pub data: Vec<u8>,
+        }
+
+        impl Clientbound for LoginPluginRequest {
+            const ID: i32 = LOGIN_PLUGIN_REQUEST;
+            fn write(&self, w: &mut Writer) {
+                w.write_varint(self.message_id);
+                w.write_string(&self.channel);
+                w.write_fixed(&self.data);
+            }
+        }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct Disconnect {

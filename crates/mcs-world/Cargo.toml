@@ -8,8 +8,11 @@ license.workspace = true
 
 [dependencies]
 flate2.workspace = true
+md-5.workspace = true
 mcs-data = { path = "../mcs-data" }
 mcs-nbt = { path = "../mcs-nbt" }
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

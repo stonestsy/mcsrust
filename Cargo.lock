@@ -729,6 +729,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "thiserror",
  "tokio",
  "toml",
@@ -745,6 +746,9 @@ dependencies = [
  "mcs-data",
  "mcs-nbt",
  "mcs-protocol",
+ "md-5",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tracing",
 ]

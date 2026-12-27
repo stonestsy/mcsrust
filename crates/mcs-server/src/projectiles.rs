@@ -392,19 +392,19 @@ impl Game {
                         proj.damage,
                         DamageKind::Projectile(proj.owner_name.clone()),
                     );
-                    self.play_world_sound("entity.arrow.hit_player", 7, pos.0, pos.1, pos.2, 1.0, 1.0);
+                    self.knockback_player(&uuid, proj.vx, proj.vz, 0.45);
+                    // Vanilla plays the player-hit ping quietly and at a lower pitch.
+                    self.play_world_sound("entity.arrow.hit_player", 7, pos.0, pos.1, pos.2, 0.18, 0.45);
                 }
                 Some(HitTarget::Mob(mob_id)) => {
+                    self.knockback_mob(mob_id, proj.vx, proj.vz, 0.45);
                     self.damage_mob(mob_id, proj.damage, &proj.owner_name);
                     self.play_world_sound("entity.arrow.hit", 6, pos.0, pos.1, pos.2, 1.0, 1.0);
                 }
                 None => {}
             },
-            ProjectileKind::Snowball => {
-                self.play_world_sound("entity.generic.splash", 6, pos.0, pos.1, pos.2, 0.5, 1.2);
-            }
-            ProjectileKind::Egg => {
-                if rand::random::<u8>() % 8 == 0 {
+            ProjectileKind::Snowball | ProjectileKind::Egg => {
+                if proj.kind == ProjectileKind::Egg && rand::random::<u8>() % 8 == 0 {
                     self.spawn_mob(
                         crate::mobs::MobKind::Chicken,
                         proj.dim,
@@ -412,6 +412,15 @@ impl Game {
                         pos.1,
                         pos.2,
                     );
+                }
+                match target {
+                    Some(HitTarget::Player(uuid)) => {
+                        self.knockback_player(&uuid, proj.vx, proj.vz, 0.25);
+                    }
+                    Some(HitTarget::Mob(mob_id)) => {
+                        self.knockback_mob(mob_id, proj.vx, proj.vz, 0.25);
+                    }
+                    None => {}
                 }
                 self.play_world_sound("entity.generic.splash", 6, pos.0, pos.1, pos.2, 0.5, 1.2);
             }

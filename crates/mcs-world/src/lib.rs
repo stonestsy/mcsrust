@@ -15,11 +15,15 @@
 pub mod anvil;
 pub mod chunk;
 pub mod light;
+pub mod nether;
 pub mod noise;
 pub mod structures;
+mod vanilla_assets;
+pub mod vanilla;
 pub mod world;
 
 pub use anvil::{AnvilError, RegionCompression, RegionStorage};
+pub use vanilla::VanillaOverworld;
 pub use chunk::{BlockEntity, Chunk, ChunkPos, DimensionInfo, EncodedChunk, Section};
 pub use light::LightData;
 pub use noise::{sapling_tree_kind, Biome, NoiseTerrain, Perlin, TreeKind, WATER_LEVEL};

@@ -243,6 +243,7 @@ impl Game {
             slots: vec![ItemStack::EMPTY; 2],
             pos: Some(pos),
             dim: Some(dim),
+            vehicle: None,
             rename: String::new(),
         });
         player.send_cb(&cb::OpenScreen {

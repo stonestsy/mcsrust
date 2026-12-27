@@ -13,7 +13,9 @@ use tracing::{debug, warn};
 
 use crate::anvil::{AnvilError, RegionCompression, RegionStorage, chunk_from_nbt, chunk_to_nbt};
 use crate::chunk::{BlockEntity, Chunk, ChunkPos, DimensionInfo, EncodedChunk};
+use crate::nether::NetherGenerator;
 use crate::noise::{NoiseTerrain, TreeKind};
+use crate::vanilla::VanillaOverworld;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorldError {
@@ -171,6 +173,10 @@ pub struct World {
     pub generator: GeneratorKind,
     /// Precomputed noise fields for the overworld.
     noise: NoiseTerrain,
+    /// Vanilla-faithful overworld noise generator (terrain, caves, surface, biomes).
+    vanilla: VanillaOverworld,
+    /// Vanilla-like terrain generator for the Nether.
+    nether: NetherGenerator,
     /// Global weather: precipitation active, thunder active and ticks until the next change.
     pub raining: bool,
     pub thundering: bool,
@@ -246,22 +252,60 @@ impl World {
             world_seed,
             generator,
             noise: NoiseTerrain::new(world_seed),
+            vanilla: VanillaOverworld::new(world_seed),
+            nether: NetherGenerator::new(world_seed),
             raining: meta.raining.unwrap_or(false),
             thundering: meta.thundering.unwrap_or(false),
             weather_ticks: meta.weather_ticks.unwrap_or(12_000),
             pending_fire_blocks: Vec::new(),
         };
-        if meta.spawn.is_none() && generator == GeneratorKind::Noise {
-            let (x, y, z) = world.find_noise_spawn();
-            world.spawn_x = x;
-            world.spawn_y = y;
-            world.spawn_z = z;
+        let mut meta_dirty = meta.seed.is_none() || meta.generator.is_none() || meta.spawn.is_none();
+        if generator == GeneratorKind::Noise {
+            // Noise worlds must spawn on the surface: recompute stale spawn points that
+            // end up inside solid rock, water or below the terrain (for example a spawn
+            // inherited from a world that was originally superflat).
+            let valid = meta
+                .spawn
+                .is_some_and(|(x, y, z)| world.is_valid_noise_spawn(x, y, z));
+            if !valid {
+                let (x, y, z) = world.find_noise_spawn();
+                world.spawn_x = x;
+                world.spawn_y = y;
+                world.spawn_z = z;
+                meta_dirty = true;
+            }
         }
         // Persist the seed/generator/spawn immediately so a fresh world keeps its identity.
-        if meta.seed.is_none() || meta.generator.is_none() || meta.spawn.is_none() {
+        if meta_dirty {
             let _ = world.save_meta();
         }
         Ok(world)
+    }
+
+    /// Whether `(x, y, z)` is a safe above-ground spawn on the noise terrain: solid,
+    /// non-liquid ground below, with air at the feet and head positions.
+    fn is_valid_noise_spawn(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let ow = DimensionKind::Overworld;
+        let info = self.info(ow).clone();
+        if y < 63 || y > info.max_y() - 2 {
+            return false;
+        }
+        let cp = ChunkPos::from_block(x, z);
+        self.ensure_chunk(ow, cp);
+        let Some(chunk) = self.loaded_chunk(ow, cp) else {
+            return false;
+        };
+        let lx = x.rem_euclid(16);
+        let lz = z.rem_euclid(16);
+        let below = chunk.get_block(&info, lx, y - 1, lz);
+        let feet = chunk.get_block(&info, lx, y, lz);
+        let head = chunk.get_block(&info, lx, y + 1, lz);
+        data::is_solid(below)
+            && !data::is_liquid(below)
+            && !data::is_solid(feet)
+            && !data::is_liquid(feet)
+            && !data::is_solid(head)
+            && !data::is_liquid(head)
     }
 
     /// Finds a safe dry spawn point near the origin on the noise terrain, expanding to the
@@ -269,20 +313,23 @@ impl World {
     fn find_noise_spawn(&mut self) -> (i32, i32, i32) {
         let ow = DimensionKind::Overworld;
         let info = self.info(ow).clone();
+        // Start where vanilla's Climate.findSpawnPosition points (land-biased climate target).
+        let (spawn_x, spawn_z) = self.vanilla.find_spawn_xz();
+        let center_chunk = ChunkPos::from_block(spawn_x, spawn_z);
         let mut best_any: Option<(i32, i32, i32, i32)> = None;
-        for ring in 0..=2i32 {
+        for ring in 0..=4i32 {
             let mut best_land: Option<(i32, i32, i32, i64)> = None;
             for cz in -ring..=ring {
                 for cx in -ring..=ring {
                     if ring > 0 && cx.abs() != ring && cz.abs() != ring {
                         continue;
                     }
-                    let cp = ChunkPos::new(cx, cz);
+                    let cp = ChunkPos::new(center_chunk.x + cx, center_chunk.z + cz);
                     self.ensure_chunk(ow, cp);
                     let mut local_land: Option<(i32, i32, i32, i64)> = None;
                     let mut local_any: Option<(i32, i32, i32, i32)> = None;
                     if let Some(chunk) = self.loaded_chunk(ow, cp) {
-                        let (ox, oz) = (cx * 16, cz * 16);
+                        let (ox, oz) = (cp.x * 16, cp.z * 16);
                         for lz in 0..16i32 {
                             for lx in 0..16i32 {
                                 // Skip non-solid cover (snow, plants, water) to find the ground.
@@ -325,7 +372,9 @@ impl World {
                                             | "coarse_dirt"
                                     );
                                 if dry {
-                                    let d = i64::from(wx) * i64::from(wx) + i64::from(wz) * i64::from(wz);
+                                    let dx = i64::from(wx - spawn_x);
+                                    let dz = i64::from(wz - spawn_z);
+                                    let d = dx * dx + dz * dz;
                                     if local_land.map_or(true, |(_, _, _, bd)| d < bd) {
                                         local_land = Some((wx, spawn_y, wz, d));
                                     }
@@ -377,7 +426,11 @@ impl World {
 
     /// Whether precipitation falls as accumulating snow at this column.
     pub fn snow_capable(&self, kind: DimensionKind, x: i32, z: i32) -> bool {
-        kind == DimensionKind::Overworld && self.noise.snow_capable(x, z)
+        kind == DimensionKind::Overworld
+            && match self.generator {
+                GeneratorKind::Noise => self.vanilla.snow_capable(x, z),
+                GeneratorKind::Flat => self.noise.snow_capable(x, z),
+            }
     }
 
     /// Grows a tree at world column (`wx`, `wz`) whose first trunk block sits at `base_y`.
@@ -451,7 +504,9 @@ impl World {
         match kind {
             DimensionKind::Overworld => match self.generator {
                 GeneratorKind::Flat => self.generate_superflat(pos),
-                GeneratorKind::Noise => self.noise.generate(self.info(DimensionKind::Overworld), pos),
+                GeneratorKind::Noise => self
+                    .vanilla
+                    .generate_chunk(self.info(DimensionKind::Overworld), pos),
             },
             DimensionKind::Nether => self.generate_nether(pos),
             DimensionKind::End => self.generate_end(pos),
@@ -479,77 +534,12 @@ impl World {
         chunk
     }
 
-    /// Nether chunk: bedrock floor, netherrack ground up to y=32, open air, netherrack
-    /// ceiling from y=112 with a bedrock roof at y=127.
+    /// Nether chunk: vanilla-like noise terrain (lava sea at y=31, netherrack landmasses and
+    /// ceiling, five nether biomes, huge fungi, glowstone clusters, ores and fire) with
+    /// nether fortresses and bastion remnants on top.
     fn generate_nether(&self, pos: ChunkPos) -> Chunk {
         let info = self.info(DimensionKind::Nether);
-        let mut chunk = Chunk::new(pos, info);
-        let bedrock = data::default_state("bedrock").unwrap_or(1);
-        let netherrack = data::default_state("netherrack").unwrap_or(1);
-        let soul_sand = data::default_state("soul_sand").unwrap_or(1);
-        let nether_wart = data::default_state("nether_wart").unwrap_or(1);
-        for x in 0..16 {
-            for z in 0..16 {
-                chunk.set_block(info, x, 0, z, bedrock);
-                for y in 1..=32 {
-                    chunk.set_block(info, x, y, z, netherrack);
-                }
-                // Soul sand patches on the nether floor, some carrying wild nether wart.
-                let wx = pos.x * 16 + x;
-                let wz = pos.z * 16 + z;
-                let mut h = (wx as u32).wrapping_mul(0x9e37_79b1)
-                    ^ (wz as u32).wrapping_mul(0x85eb_ca77)
-                    ^ (self.world_seed as u32).wrapping_mul(0xc2b2_ae3d);
-                h ^= h >> 16;
-                h = h.wrapping_mul(0x7feb_352d);
-                h ^= h >> 15;
-                h = h.wrapping_mul(0x846c_a68b);
-                h ^= h >> 16;
-                if h % 100 < 12 {
-                    chunk.set_block(info, x, 32, z, soul_sand);
-                    chunk.set_block(info, x, 31, z, soul_sand);
-                    if h % 100 < 4 {
-                        if let Some(wart) = data::with_state_property(
-                            nether_wart,
-                            "age",
-                            &((h >> 8) % 4).to_string(),
-                        ) {
-                            chunk.set_block(info, x, 33, z, wart);
-                        }
-                    }
-                }
-                for y in 112..=126 {
-                    chunk.set_block(info, x, y, z, netherrack);
-                }
-                chunk.set_block(info, x, 127, z, bedrock);
-                // Nether ores inside the lower netherrack layer.
-                let ore_hash = h.wrapping_mul(0x9e37_79b9).rotate_left(13);
-                for i in 0..5u32 {
-                    let oy = 1 + (ore_hash.wrapping_add(i.wrapping_mul(0x9e37_79b1)) % 30) as i32;
-                    if chunk.get_block(info, x, oy, z) != netherrack {
-                        continue;
-                    }
-                    let roll = (ore_hash >> (i * 5)) % 100;
-                    if roll < 4 {
-                        if let Some(quartz) = data::default_state("nether_quartz_ore") {
-                            chunk.set_block(info, x, oy, z, quartz);
-                        }
-                    } else if roll < 6 {
-                        if let Some(gold) = data::default_state("nether_gold_ore") {
-                            chunk.set_block(info, x, oy, z, gold);
-                        }
-                    }
-                }
-                if ore_hash % 1000 < 8 {
-                    if let Some(debris) = data::default_state("ancient_debris") {
-                        let oy = 8 + (ore_hash % 17) as i32;
-                        if chunk.get_block(info, x, oy, z) == netherrack {
-                            chunk.set_block(info, x, oy, z, debris);
-                        }
-                    }
-                }
-            }
-        }
+        let mut chunk = self.nether.generate(info, pos);
         // Nether fortresses (bridges, towers, chests and nether wart patches).
         crate::structures::generate_nether_fortress(info, pos, self.world_seed, &mut chunk);
         // Bastion remnants (blackstone keeps and gold treasure).
@@ -677,6 +667,35 @@ impl World {
             .map_or(0, |chunk| chunk.get_block(&dim.info, x, y, z))
     }
 
+    /// Sky and block light levels (0..=15) at a world position whose chunk is already
+    /// loaded, using the cached encoded chunk payload (or computing it from the loaded
+    /// neighbours). Returns `(0, 0)` for unloaded chunks and out-of-range heights.
+    pub fn light_at(&mut self, kind: DimensionKind, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let info = self.info(kind).clone();
+        if y < info.min_y || y > info.max_y() {
+            return (0, 0);
+        }
+        let pos = ChunkPos::from_block(x, z);
+        let dim = self.dim_mut(kind);
+        if !dim.chunks.contains_key(&pos) {
+            return (0, 0);
+        }
+        if !dim.encoded_cache.contains_key(&pos) {
+            let encoded = match dim.chunks.get(&pos) {
+                Some(chunk) => chunk.encode_with_neighbors(&dim.info, Some(&dim.chunks)),
+                None => return (0, 0),
+            };
+            dim.encoded_cache.insert(pos, Arc::new(encoded));
+        }
+        let Some(encoded) = dim.encoded_cache.get(&pos) else {
+            return (0, 0);
+        };
+        (
+            crate::light::sky_light_at(&encoded.light, &info, x, y, z),
+            crate::light::block_light_at(&encoded.light, &info, x, y, z),
+        )
+    }
+
     /// Sets a block at world coordinates, returning whether the state changed. A block
     /// entity at the position is removed when the block kind changes.
     pub fn set_block(&mut self, kind: DimensionKind, x: i32, y: i32, z: i32, state: u16) -> bool {
@@ -778,11 +797,54 @@ impl World {
         (f64::from(self.spawn_x) + 0.5, f64::from(self.spawn_y), f64::from(self.spawn_z) + 0.5)
     }
 
-    /// The arrival position for a dimension (overworld uses the world spawn).
-    pub fn arrival_position(&self, kind: DimensionKind) -> (f64, f64, f64) {
+    /// The arrival position for a dimension (overworld uses the world spawn; the nether
+    /// picks a safe standing spot above the lava sea near the origin).
+    pub fn arrival_position(&mut self, kind: DimensionKind) -> (f64, f64, f64) {
         match kind {
             DimensionKind::Overworld => self.spawn_position(),
-            _ => kind.arrival_position(),
+            DimensionKind::Nether => {
+                let cp = ChunkPos::new(0, 0);
+                self.ensure_chunk(kind, cp);
+                let dim = self.dim(kind);
+                let info = dim.info.clone();
+                if let Some(chunk) = dim.chunks.get(&cp) {
+                    for r in 0..=12i32 {
+                        for dz in -r..=r {
+                            for dx in -r..=r {
+                                if r > 0 && dx.abs() != r && dz.abs() != r {
+                                    continue;
+                                }
+                                for y in (33..=100).rev() {
+                                    let state = chunk.get_block(&info, dx, y, dz);
+                                    if !data::is_solid(state) {
+                                        continue;
+                                    }
+                                    let name = data::block_name(state);
+                                    if name == "lava" || name == "bedrock" {
+                                        continue;
+                                    }
+                                    let a = chunk.get_block(&info, dx, y + 1, dz);
+                                    let b = chunk.get_block(&info, dx, y + 2, dz);
+                                    let below = chunk.get_block(&info, dx, y - 1, dz);
+                                    if data::is_air(a)
+                                        && data::is_air(b)
+                                        && data::is_solid(below)
+                                        && data::block_name(below) != "lava"
+                                    {
+                                        return (
+                                            f64::from(dx) + 0.5,
+                                            f64::from(y + 1),
+                                            f64::from(dz) + 0.5,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (0.5, 34.0, 0.5)
+            }
+            DimensionKind::End => kind.arrival_position(),
         }
     }
 
@@ -958,39 +1020,112 @@ mod tests {
         .unwrap();
         let nether = DimensionKind::Nether;
         let end = DimensionKind::End;
-        // Nether layout: bedrock floor, netherrack up to y=32, air in the middle, roof.
-        assert_eq!(world.get_block(nether, 0, 0, 0), data::default_state("bedrock").unwrap());
-        assert_eq!(world.get_block(nether, 3, 20, 3), data::default_state("netherrack").unwrap());
-        assert!(data::is_air(world.get_block(nether, 3, 60, 3)));
-        assert_eq!(world.get_block(nether, 3, 120, 3), data::default_state("netherrack").unwrap());
-        assert_eq!(world.get_block(nether, 3, 127, 3), data::default_state("bedrock").unwrap());
-        assert!(!world.info(nether).has_skylight);
-        // Soul sand patches with wild nether wart appear on the nether floor.
-        let mut found_soul = false;
-        let mut found_wart = false;
-        for cz in 0..2 {
-            for cx in 0..2 {
-                let chunk = world.generate_chunk(nether, ChunkPos::new(cx, cz));
+        // Nether layout: bedrock floor at y=0, a lava sea at y<=31, rugged netherrack
+        // landmasses and ceiling, a sealed bedrock roof at y=123..=127 and air above it.
+        let info = world.info(nether).clone();
+        let bedrock = data::default_state("bedrock").unwrap();
+        assert_eq!(world.get_block(nether, 0, 0, 0), bedrock);
+        assert_eq!(world.get_block(nether, 3, 127, 3), bedrock);
+        assert!(data::is_air(world.get_block(nether, 3, 128, 3)));
+        assert!(data::is_air(world.get_block(nether, 3, 200, 3)));
+        assert!(!info.has_skylight);
+        // Generate a 7x7 chunk region around the origin and collect block statistics.
+        let mut counts: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
+        let mut biomes: std::collections::HashSet<u8> = std::collections::HashSet::new();
+        let mut total_cells = 0usize;
+        let mut non_air_cells = 0usize;
+        let mut lava_blocks = 0usize;
+        for cz in -3..=3 {
+            for cx in -3..=3 {
+                let cp = ChunkPos::new(cx, cz);
+                world.ensure_chunk(nether, cp);
+                let chunk = world.loaded_chunk(nether, cp).unwrap();
                 for sec in &chunk.sections {
+                    biomes.extend(sec.biomes.iter().copied());
+                    total_cells += 4096;
+                    non_air_cells += usize::from(sec.non_air);
                     if let Some(blocks) = sec.blocks() {
                         for &state in blocks.iter() {
-                            match data::block_name(state) {
-                                "soul_sand" => found_soul = true,
-                                "nether_wart" => found_wart = true,
-                                _ => {}
+                            if state == 0 {
+                                continue;
                             }
+                            let name = data::block_name(state);
+                            if name == "lava" {
+                                lava_blocks += 1;
+                            } else if !data::is_air(state) {
+                                *counts.entry(name).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                let (ox, oz) = chunk.pos.block_origin();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        // Roof is sealed and there is no open air at or below sea level.
+                        assert_eq!(chunk.get_block(&info, ox + x, 127, oz + z), bedrock);
+                        for y in 0..=31 {
+                            let state = chunk.get_block(&info, ox + x, y, oz + z);
+                            let name = data::block_name(state);
+                            assert!(
+                                name == "lava" || data::is_solid(state),
+                                "open cell below sea level at y={y}: {name}"
+                            );
                         }
                     }
                 }
             }
         }
-        assert!(found_soul, "nether soul sand patches missing");
-        assert!(found_wart, "nether wart missing on soul sand");
+        let netherrack = counts.get("netherrack").copied().unwrap_or(0);
+        let air_count = total_cells - non_air_cells;
+        let signs = counts.get("bedrock").copied().unwrap_or(0);
+        assert!(netherrack > 20_000, "netherrack terrain missing, got {netherrack}");
+        assert!(lava_blocks > 2_000, "lava sea missing, got {lava_blocks} lava blocks");
+        assert!(air_count > 10_000, "open nether caverns missing, got {air_count} air blocks");
+        assert!(signs > 2_000, "bedrock floor/roof missing, got {signs}");
+        // The nether is not a flat slab: terrain height varies a lot between columns.
+        let mut heights = Vec::new();
+        for x in 0..64 {
+            for z in 0..64 {
+                for y in (33..=75).rev() {
+                    let s = world.get_block(nether, x, y, z);
+                    let above = world.get_block(nether, x, y + 1, z);
+                    let n = data::block_name(s);
+                    if n != "air" && n != "lava" && data::is_air(above) {
+                        heights.push(y);
+                        break;
+                    }
+                }
+            }
+        }
+        let min_h = *heights.iter().min().unwrap();
+        let max_h = *heights.iter().max().unwrap();
+        assert!(max_h - min_h >= 20, "nether relief too flat: {min_h}..={max_h}");
+        // Vanilla nether materials show up across the region.
+        for expected in ["soul_sand", "glowstone", "nether_quartz_ore", "nether_gold_ore"] {
+            assert!(
+                counts.get(expected).copied().unwrap_or(0) > 0,
+                "nether {expected} missing"
+            );
+        }
+        let distinct_biomes: std::collections::HashSet<u8> = biomes
+            .into_iter()
+            .filter(|&id| data::biome_name(i32::from(id)).is_some())
+            .collect();
+        assert!(
+            distinct_biomes.len() >= 2,
+            "nether biomes should vary, got {distinct_biomes:?}"
+        );
         // End island: end stone platform around the origin, void elsewhere.
         assert_eq!(world.get_block(end, 0, 63, 0), data::default_state("end_stone").unwrap());
         assert!(data::is_air(world.get_block(end, 0, 70, 0)));
         assert!(data::is_air(world.get_block(end, 500, 60, 500)));
-        assert_eq!(world.arrival_position(nether), (0.5, 33.0, 0.5));
+        let (ax, ay, az) = world.arrival_position(nether);
+        let (bx, by, bz) = (ax.floor() as i32, ay.floor() as i32, az.floor() as i32);
+        assert!(by > 32, "nether arrival must be above the lava sea, got y={by}");
+        assert!(data::is_air(world.get_block(nether, bx, by, bz)));
+        assert!(data::is_air(world.get_block(nether, bx, by + 1, bz)));
+        assert!(data::is_solid(world.get_block(nether, bx, by - 1, bz)));
         // Blocks are stored per dimension.
         let stone = data::default_state("stone").unwrap();
         assert!(world.set_block(nether, 0, 40, 0, stone));
@@ -1086,6 +1221,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn stale_noise_spawn_is_recomputed_onto_the_surface() {
+        let dir = temp_world("stale-spawn");
+        fs::create_dir_all(&dir).unwrap();
+        // Simulate a noise world whose metadata still holds a superflat spawn at y=-60.
+        fs::write(
+            dir.join(META_FILE),
+            "seed=424242\ngenerator=noise\nspawn=0,-60,0\n",
+        )
+        .unwrap();
+        let options = WorldOptions {
+            generator: GeneratorKind::Noise,
+            seed: Some(1),
+            region_compression: RegionCompression::Zlib,
+        };
+        let mut world = World::open_with(&dir, options).unwrap();
+        assert_eq!(world.seed(), 424_242);
+        assert_ne!((world.spawn_x, world.spawn_y, world.spawn_z), (0, -60, 0));
+        let (sx, sy, sz) = world.spawn_position();
+        let (bx, by, bz) = (sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
+        assert!(by >= 63, "spawn must be on the surface, y={by}");
+        assert!(data::is_solid(world.get_block(DimensionKind::Overworld, bx, by - 1, bz)));
+        assert!(!data::is_liquid(world.get_block(DimensionKind::Overworld, bx, by - 1, bz)));
+        assert!(!data::is_solid(world.get_block(DimensionKind::Overworld, bx, by, bz)));
+        assert!(!data::is_solid(world.get_block(DimensionKind::Overworld, bx, by + 1, bz)));
+        // The corrected spawn is persisted so it stays stable across restarts.
+        let saved = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(saved.contains(&format!("spawn={},{},{}", bx, by, bz)), "{saved}");
+        drop(world);
+        let reopened = World::open_with(&dir, options).unwrap();
+        assert_eq!((reopened.spawn_x, reopened.spawn_y, reopened.spawn_z), (bx, by, bz));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

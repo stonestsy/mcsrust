@@ -725,11 +725,11 @@ mod tests {
         // With no charges left, dying falls back to the world spawn and clears the point.
         assert!(game.damage_player(&uuid, 100.0, DamageKind::Generic));
         game.handle_respawn(&uuid);
+        let (sx, sy, sz) = game.world.arrival_position(ow);
         let p = game.players.get(&uuid).unwrap();
         assert!(!p.dead);
         assert_eq!(p.dim, ow);
         assert!(p.respawn_point.is_none());
-        let (sx, sy, sz) = game.world.arrival_position(ow);
         assert!((p.x - sx).abs() < 0.01 && (p.y - sy).abs() < 0.01 && (p.z - sz).abs() < 0.01);
         drop(game);
         let _ = std::fs::remove_dir_all(&dir);

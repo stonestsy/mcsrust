@@ -104,7 +104,7 @@ fn is_container(name: &str) -> bool {
     matches!(
         name,
         "chest" | "trapped_chest" | "barrel" | "furnace" | "blast_furnace" | "smoker"
-            | "brewing_stand" | "hopper"
+            | "brewing_stand" | "hopper" | "dispenser" | "dropper"
     )
 }
 
@@ -165,6 +165,16 @@ fn container_signal(game: &mut Game, dim: DimensionKind, pos: BlockPos, state: u
             } else if let Some(be) = game.world.block_entity(dim, pos.x, pos.y, pos.z) {
                 let h = crate::hopper::hopper_from_nbt(&be.nbt);
                 slots_fullness(&h.slots)
+            } else {
+                (0.0, false)
+            }
+        }
+        "dispenser" | "dropper" => {
+            if let Some(d) = game.dispensers.get(&(dim, pos)) {
+                slots_fullness(&d.slots)
+            } else if let Some(be) = game.world.block_entity(dim, pos.x, pos.y, pos.z) {
+                let d = crate::dispenser::dispenser_from_nbt(&be.nbt);
+                slots_fullness(&d.slots)
             } else {
                 (0.0, false)
             }
@@ -742,6 +752,8 @@ fn update_targets(game: &mut Game, dim: DimensionKind, center: BlockPos) -> Vec<
                         | "sticky_piston"
                         | "tnt"
                         | "hopper"
+                        | "dispenser"
+                        | "dropper"
                 ) || name.ends_with("_door")
                     || name.ends_with("_trapdoor")
                 {
@@ -859,6 +871,24 @@ fn update_targets(game: &mut Game, dim: DimensionKind, center: BlockPos) -> Vec<
                     ) {
                         if game.apply_block_change(dim, pos, ns) {
                             changed.push(pos);
+                        }
+                    }
+                }
+            }
+            "dispenser" | "dropper" => {
+                // Trigger on the rising edge of redstone power.
+                let want = neighbor_powered(game, dim, pos, None);
+                if want != prop_bool(state, "triggered") {
+                    if let Some(ns) = data::with_state_property(
+                        state,
+                        "triggered",
+                        if want { "true" } else { "false" },
+                    ) {
+                        if game.apply_block_change(dim, pos, ns) {
+                            changed.push(pos);
+                            if want {
+                                game.trigger_dispenser(dim, pos, name == "dropper");
+                            }
                         }
                     }
                 }

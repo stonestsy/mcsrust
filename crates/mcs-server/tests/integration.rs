@@ -1247,6 +1247,34 @@ async fn combat_damages_mobs_and_player_death_respawns() {
     // Perform respawn.
     c.send(raw(sb::CLIENT_COMMAND, |w| w.write_varint(0))).await;
     wait_until(&mut c, |p| p.id == cb::RESPAWN).await;
+    // Clients keep showing the "Loading terrain" screen until GameEvent 13 arrives after
+    // Respawn and the chunk at the player's new position is streamed again.
+    wait_until(&mut c, |p| {
+        if p.id != cb::GAME_EVENT {
+            return false;
+        }
+        let mut r = p.reader();
+        let reason = r.read_u8().unwrap();
+        let value = r.read_f32().unwrap();
+        reason == 13 && value == 0.0
+    })
+    .await;
+    let mut saw_center_chunk = false;
+    wait_until(&mut c, |p| {
+        if p.id == cb::MAP_CHUNK {
+            let mut r = p.reader();
+            if r.read_i32().ok() == Some(0) && r.read_i32().ok() == Some(0) {
+                saw_center_chunk = true;
+            }
+        }
+        p.id == cb::CHUNK_BATCH_FINISHED
+    })
+    .await;
+    assert!(
+        saw_center_chunk,
+        "the chunk at the respawn point must be sent again after respawning"
+    );
+    c.send(raw(sb::CHUNK_BATCH_RECEIVED, |w| w.write_f32(32.0))).await;
     let mut alive = false;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(25)).await;

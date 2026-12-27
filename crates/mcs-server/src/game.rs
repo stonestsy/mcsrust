@@ -349,10 +349,24 @@ pub struct Game {
     pub enchant_offers: HashMap<Uuid, [crate::enchanting::EnchantOffer; 3]>,
     /// Live hopper states keyed by dimension and block position.
     pub hoppers: HashMap<(DimensionKind, BlockPos), crate::hopper::HopperState>,
+    /// Live dispenser/dropper states keyed by dimension and block position.
+    pub dispensers: HashMap<(DimensionKind, BlockPos), crate::dispenser::DispenserState>,
     /// Live dropped item entities keyed by entity id.
     pub dropped_items: HashMap<i32, crate::item_entities::DroppedItem>,
     /// Live projectile entities keyed by entity id.
     pub projectiles: HashMap<i32, crate::projectiles::Projectile>,
+    /// Live item frame entities keyed by entity id.
+    pub item_frames: HashMap<i32, crate::item_frames::ItemFrame>,
+    /// Live painting entities keyed by entity id.
+    pub paintings: HashMap<i32, crate::paintings::Painting>,
+    /// Live vehicle entities (minecarts, boats) keyed by entity id.
+    pub vehicles: HashMap<i32, crate::vehicles::Vehicle>,
+    /// Active villager trading sessions keyed by player uuid.
+    pub merchant_sessions: HashMap<Uuid, crate::merchant::MerchantSession>,
+    /// Active beacon effect selections keyed by dimension and beacon position.
+    pub beacons: HashMap<(DimensionKind, BlockPos), crate::workstations::BeaconState>,
+    /// Books resting on lecterns keyed by dimension and lectern position.
+    pub lecterns: HashMap<(DimensionKind, BlockPos), crate::workstations::LecternState>,
     pub difficulty: u8,
     pub whitelist: HashSet<String>,
     pub whitelist_enabled: bool,
@@ -465,8 +479,15 @@ impl Game {
             primed_tnt: Vec::new(),
             enchant_offers: HashMap::new(),
             hoppers: HashMap::new(),
+            dispensers: HashMap::new(),
             dropped_items: HashMap::new(),
             projectiles: HashMap::new(),
+            item_frames: HashMap::new(),
+            paintings: HashMap::new(),
+            vehicles: HashMap::new(),
+            merchant_sessions: HashMap::new(),
+            beacons: HashMap::new(),
+            lecterns: HashMap::new(),
             difficulty: config.difficulty,
             whitelist,
             whitelist_enabled,
@@ -1206,6 +1227,8 @@ impl Game {
     /// Removes a player, notifies the others and saves their data.
     pub fn remove_player(&mut self, uuid: &Uuid) -> Option<Player> {
         let mut player = self.players.remove(uuid)?;
+        self.merchant_sessions.remove(uuid);
+        self.dismount_vehicle(uuid);
         // Commit any open container and return carried items to the inventory before saving.
         let window = player.open_window.take();
         containers::close_window_into(&mut self.chests, &mut player.inventory, &mut player.cursor, window);
@@ -1798,6 +1821,8 @@ impl Game {
         if let Some(player) = self.players.get_mut(uuid) {
             player.mining = None;
         }
+        self.break_item_frames_on_block(dim, pos);
+        self.break_paintings_on_block(dim, pos);
         if name == "chest" || name == "trapped_chest" || name == "barrel" {
             let slots = self.load_chest_slots(dim, pos);
             if let Some(player) = self.players.get_mut(uuid) {
@@ -1817,6 +1842,12 @@ impl Game {
         }
         if name == "hopper" {
             self.drop_hopper_contents(dim, pos, uuid);
+        }
+        if name == "dispenser" || name == "dropper" {
+            self.drop_dispenser_contents(dim, pos, uuid);
+        }
+        if name == "lectern" {
+            self.drop_lectern_contents(dim, pos);
         }
         if !creative {
             let held_id = self.players.get(uuid).map_or(0, |p| p.held_item().item_id);
@@ -1918,6 +1949,20 @@ impl Game {
         if dx * dx + dy * dy + dz * dz > 8.0 * 8.0 {
             return;
         }
+        // Item frames attach to the clicked face.
+        if let Some(glow) = crate::item_frames::is_item_frame_item(held.item_id) {
+            if self.place_item_frame(dim, place.location, place.direction, glow) {
+                crate::item_frames::consume_frame_item(self, uuid, game_mode);
+            }
+            return;
+        }
+        // Paintings mount on horizontal wall faces.
+        if crate::paintings::is_painting_item(held.item_id) {
+            if self.place_painting(dim, place.location, place.direction) {
+                crate::paintings::consume_painting_item(self, uuid, game_mode);
+            }
+            return;
+        }
         let clicked_state = self
             .world
             .get_block(dim, place.location.x, place.location.y, place.location.z);
@@ -1930,7 +1975,7 @@ impl Game {
                 self.open_chest(uuid, dim, place.location);
                 return;
             }
-            "furnace" => {
+            "furnace" | "blast_furnace" | "smoker" => {
                 self.open_furnace(uuid, dim, place.location);
                 return;
             }
@@ -1948,6 +1993,52 @@ impl Game {
             }
             "hopper" => {
                 self.open_hopper(uuid, dim, place.location);
+                return;
+            }
+            "dispenser" | "dropper" => {
+                self.open_dispenser(uuid, dim, place.location);
+                return;
+            }
+            "stonecutter" => {
+                self.open_stonecutter(uuid, dim, place.location);
+                return;
+            }
+            "smithing_table" => {
+                self.open_smithing(uuid, dim, place.location);
+                return;
+            }
+            "grindstone" => {
+                self.open_grindstone(uuid, dim, place.location);
+                return;
+            }
+            "cartography_table" => {
+                self.open_cartography(uuid, dim, place.location);
+                return;
+            }
+            "loom" => {
+                self.open_loom(uuid, dim, place.location);
+                return;
+            }
+            "lectern" => {
+                crate::workstations::use_lectern(
+                    self,
+                    uuid,
+                    dim,
+                    place.location,
+                    &held,
+                    game_mode,
+                );
+                return;
+            }
+            "beacon" => {
+                self.open_beacon(uuid, dim, place.location);
+                return;
+            }
+            name if name.ends_with("_sign") => {
+                if crate::signs::interact_sign(self, uuid, dim, place.location, &held, game_mode) {
+                    return;
+                }
+                self.open_sign_editor(uuid, place.location, true);
                 return;
             }
             "lever" => {
@@ -1996,6 +2087,16 @@ impl Game {
                 return;
             }
             _ => {}
+        }
+        // Spawn eggs spawn the matching mob on the clicked or adjacent block.
+        if crate::mobs::mob_kind_from_spawn_egg(held.item_id).is_some() {
+            self.handle_spawn_egg_on(uuid, dim, place.location, place.direction);
+            return;
+        }
+        // Minecarts and boats are placed by using their item on a block.
+        if crate::vehicles::is_vehicle_item(held.item_id) {
+            self.handle_vehicle_item_on(uuid, dim, place.location, place.direction);
+            return;
         }
         // Bone meal grows the clicked crop, sapling, grass, bamboo, kelp or grass block.
         if data::item_name(held.item_id) == Some("bone_meal") {
@@ -2152,6 +2253,15 @@ impl Game {
                     state = oriented;
                 }
             }
+            // Standing signs face the player (16 rotations).
+            if state_name.ends_with("_sign") && !state_name.contains("hanging") {
+                let rotation = (((f64::from(yaw) + 180.0) / 22.5).floor() as i32).rem_euclid(16);
+                if let Some(oriented) =
+                    data::with_state_property(state, "rotation", &rotation.to_string())
+                {
+                    state = oriented;
+                }
+            }
             (state, false)
         };
         if block_state == 0 {
@@ -2250,8 +2360,12 @@ impl Game {
             if game_mode != GameMode::Creative.as_i32() {
                 ticking::consume_held_item(self, uuid);
             }
-            if data::block_name(block_state) == "hopper" {
+            let placed_name = data::block_name(block_state);
+            if placed_name == "hopper" {
                 self.ensure_hopper(dim, target);
+            }
+            if placed_name.ends_with("_sign") {
+                self.ensure_sign(dim, target);
             }
             if let Some(sound) = data::sound_id("block.stone.place") {
                 self.broadcast_sound(sound, 4, target, 1.0, 1.0);
@@ -2360,8 +2474,8 @@ impl Game {
         let redstone_changed = redstone::on_block_changed(self, dim, pos);
         // Light only changes where emission or transparency changed, or when the redstone
         // engine switched a torch or lamp.
-        let old_light = (data::block_light_emission(old), data::is_transparent(old));
-        let new_light = (data::block_light_emission(state), data::is_transparent(state));
+        let old_light = (data::block_light_emission(old), data::light_opacity(old));
+        let new_light = (data::block_light_emission(state), data::light_opacity(state));
         let mut light_positions = Vec::new();
         if old_light != new_light {
             light_positions.push(pos);
@@ -2641,7 +2755,12 @@ impl Game {
                 yaw,
             },
         );
-        if let Some(sound) = data::sound_id("entity.player.hurt").or_else(|| data::sound_id("entity.generic.hurt")) {
+        let hurt_sound = if dead {
+            data::sound_id("entity.player.death").or_else(|| data::sound_id("entity.player.hurt"))
+        } else {
+            data::sound_id("entity.player.hurt").or_else(|| data::sound_id("entity.generic.hurt"))
+        };
+        if let Some(sound) = hurt_sound {
             self.broadcast_sound_at(sound, 7, px, py + 1.0, pz, 0.8, 1.0);
         }
         if dead {
@@ -2726,6 +2845,42 @@ impl Game {
         if let Some(player) = self.players.get_mut(uuid) {
             player.last_attack = Some(now);
         }
+        // A painting?
+        if let Some(painting) = self.paintings.get(&target_entity).cloned() {
+            if painting.dim == dim {
+                let dx = painting.x - ax;
+                let dy = painting.y - ay;
+                let dz = painting.z - az;
+                if dx * dx + dy * dy + dz * dz <= 4.5 * 4.5 {
+                    self.break_painting(target_entity);
+                }
+            }
+            return;
+        }
+        // A vehicle?
+        if let Some(vehicle) = self.vehicles.get(&target_entity).cloned() {
+            if vehicle.dim == dim {
+                let dx = vehicle.x - ax;
+                let dy = (vehicle.y + 0.5) - ay;
+                let dz = vehicle.z - az;
+                if dx * dx + dy * dy + dz * dz <= 4.5 * 4.5 {
+                    self.break_vehicle(target_entity);
+                }
+            }
+            return;
+        }
+        // An item frame?
+        if let Some(frame) = self.item_frames.get(&target_entity).cloned() {
+            if frame.dim == dim {
+                let dx = frame.x - ax;
+                let dy = frame.y - ay;
+                let dz = frame.z - az;
+                if dx * dx + dy * dy + dz * dz <= 4.5 * 4.5 {
+                    self.break_item_frame(target_entity);
+                }
+            }
+            return;
+        }
         // Another player?
         let target_player = self
             .players
@@ -2739,8 +2894,10 @@ impl Game {
                 let dz = tz - az;
                 if dx * dx + dy * dy + dz * dz <= 4.5 * 4.5 {
                     self.damage_player(&target_uuid, damage, DamageKind::Player(attacker_name));
+                    self.knockback_player(&target_uuid, dx, dz, 0.4);
                     self.damage_held_tool(uuid, 1);
                     crate::survival::add_exhaustion(self, uuid, 0.1);
+                    self.play_attack_sound(falling, strength, ax, ay, az);
                 }
             }
             return;
@@ -2756,11 +2913,27 @@ impl Game {
                 let dy = my - ay;
                 let dz = mz - az;
                 if dx * dx + dy * dy + dz * dz <= 4.5 * 4.5 {
+                    self.knockback_mob(target_entity, dx, dz, 0.4);
                     self.damage_mob(target_entity, damage, &attacker_name);
                     self.damage_held_tool(uuid, 1);
                     crate::survival::add_exhaustion(self, uuid, 0.1);
+                    self.play_attack_sound(falling, strength, ax, ay, az);
                 }
             }
+        }
+    }
+
+    /// Plays the vanilla melee attack sound (crit / strong / weak) at the attacker.
+    fn play_attack_sound(&self, falling: bool, strength: f32, x: f64, y: f64, z: f64) {
+        let name = if falling {
+            "entity.player.attack.crit"
+        } else if strength > 0.9 {
+            "entity.player.attack.strong"
+        } else {
+            "entity.player.attack.weak"
+        };
+        if let Some(sound) = data::sound_id(name) {
+            self.broadcast_sound_at(sound, 7, x, y, z, 1.0, 1.0);
         }
     }
 
@@ -2838,8 +3011,12 @@ impl Game {
                     chunk_z: pos.z,
                 });
             }
+        }
+        // The client recreates its level on both dimension changes and respawns, so all
+        // tracked entities must be forgotten server-side and sent again on the next tick.
+        if old_dim != target || respawn {
             let known: Vec<i32> = player.known_entities.drain().collect();
-            if !known.is_empty() {
+            if old_dim != target && !known.is_empty() {
                 player.send_cb(&cb::RemoveEntities { entity_ids: known });
             }
         }
@@ -2884,6 +3061,13 @@ impl Game {
         player.send_cb(&cb::Respawn {
             world: world_state,
             copy_metadata: 0,
+        });
+        // The client keeps showing the "Loading terrain" screen after a respawn or
+        // dimension change until it receives GameEvent 13 followed by the chunk the
+        // player stands in.
+        player.send_cb(&cb::GameEvent {
+            reason: cb::GameEvent::LEVEL_CHUNKS_LOAD_START,
+            value: 0.0,
         });
         player.send_cb(&cb::UpdateTime {
             game_time,
@@ -3071,6 +3255,14 @@ impl Game {
         for (dim, pos, state) in hoppers {
             let nbt = crate::hopper::hopper_nbt(pos, &state);
             self.world.set_block_entity(dim, "hopper", nbt);
+        }
+        let dispensers: Vec<(DimensionKind, BlockPos, crate::dispenser::DispenserState)> = self
+            .dispensers
+            .iter()
+            .map(|((dim, pos), state)| (*dim, *pos, state.clone()))
+            .collect();
+        for (dim, pos, state) in dispensers {
+            self.store_dispenser(dim, pos, &state);
         }
     }
 
@@ -3332,6 +3524,7 @@ impl Server {
         game.tick_furnaces();
         game.tick_brewing();
         game.tick_hoppers();
+        game.tick_beacons();
         // Localized thunder levels can change as players cross storm cells over time.
         if game.tick % 5 == 0 {
             let seed = game.world.seed();
@@ -3360,6 +3553,7 @@ impl Server {
 
         // --- Mobs: AI tick, periodic spawning and tracking snapshots ---
         game.tick_mobs();
+        game.tick_vehicles();
         game.tick_item_entities();
         game.tick_projectiles();
         if game.tick % 20 == 0 {
@@ -3368,6 +3562,9 @@ impl Server {
         let mob_snapshots = game.mob_snapshots();
         let item_snapshots = game.item_snapshots();
         let projectile_snapshots = game.projectile_snapshots();
+        let frame_snapshots = game.item_frame_snapshots();
+        let painting_snapshots = game.painting_snapshots();
+        let vehicle_snapshots = game.vehicle_snapshots();
 
         let snapshots: Vec<PlayerSnapshot> = game.players.values().map(Game::snapshot_of).collect();
         let uuids: Vec<Uuid> = game.players.keys().copied().collect();
@@ -3447,7 +3644,8 @@ impl Server {
                 let visible = mob.dim == player.dim && dx * dx + dy * dy + dz * dz <= range_sq;
                 if visible && !player.known_entities.contains(&mob.id) {
                     player.known_entities.insert(mob.id);
-                    let yaw8 = (mob.yaw * 256.0 / 360.0).floor() as i8;
+                    let yaw8 = crate::mobs::angle_byte(mob.yaw);
+                    let head8 = crate::mobs::angle_byte(mob.head_yaw);
                     player.send_cb(&cb::AddEntity {
                         entity_id: mob.id,
                         uuid: mob.uuid,
@@ -3457,7 +3655,7 @@ impl Server {
                         z: mob.z,
                         pitch: 0,
                         yaw: yaw8,
-                        head_pitch: yaw8,
+                        head_pitch: head8,
                         data: 0,
                     });
                     player.send_cb(&cb::EntityMetadata::health(mob.id, mob.health));
@@ -3474,6 +3672,15 @@ impl Server {
                             ),
                         ],
                     });
+                    // Held items (e.g. the skeleton's bow) are synchronized separately.
+                    if let Some(item_name) = mob.kind.main_hand_item() {
+                        if let Some(item_id) = data::item_id(item_name) {
+                            player.send_cb(&cb::EntityEquipment {
+                                entity_id: mob.id,
+                                equipments: vec![(0, ItemStack::new(item_id, 1))],
+                            });
+                        }
+                    }
                 } else if !visible && player.known_entities.remove(&mob.id) {
                     player.send_cb(&cb::RemoveEntities {
                         entity_ids: vec![mob.id],
@@ -3538,6 +3745,108 @@ impl Server {
                 } else if !visible && player.known_entities.remove(&proj.id) {
                     player.send_cb(&cb::RemoveEntities {
                         entity_ids: vec![proj.id],
+                    });
+                }
+            }
+
+            // --- Item frame tracking ---
+            for frame in &frame_snapshots {
+                let dx = frame.x - player.x;
+                let dy = frame.y - player.y;
+                let dz = frame.z - player.z;
+                let visible = frame.dim == player.dim && dx * dx + dy * dy + dz * dz <= range_sq;
+                if visible && !player.known_entities.contains(&frame.id) {
+                    player.known_entities.insert(frame.id);
+                    player.send_cb(&cb::AddEntity {
+                        entity_id: frame.id,
+                        uuid: frame.uuid,
+                        entity_type: data::entity_type_id(if frame.glow {
+                            "glow_item_frame"
+                        } else {
+                            "item_frame"
+                        })
+                        .unwrap_or(73),
+                        x: frame.x,
+                        y: frame.y,
+                        z: frame.z,
+                        pitch: 0,
+                        yaw: 0,
+                        head_pitch: 0,
+                        data: frame.facing,
+                    });
+                    player.send_cb(&cb::EntityMetadata::item_frame(
+                        frame.id,
+                        &frame.item,
+                        frame.rotation,
+                    ));
+                } else if !visible && player.known_entities.remove(&frame.id) {
+                    player.send_cb(&cb::RemoveEntities {
+                        entity_ids: vec![frame.id],
+                    });
+                }
+            }
+
+            // --- Painting tracking ---
+            for painting in &painting_snapshots {
+                let dx = painting.x - player.x;
+                let dy = painting.y - player.y;
+                let dz = painting.z - player.z;
+                let visible = painting.dim == player.dim
+                    && dx * dx + dy * dy + dz * dz <= range_sq;
+                if visible && !player.known_entities.contains(&painting.id) {
+                    player.known_entities.insert(painting.id);
+                    player.send_cb(&cb::AddEntity {
+                        entity_id: painting.id,
+                        uuid: painting.uuid,
+                        entity_type: data::entity_type_id("painting").unwrap_or(93),
+                        x: painting.x,
+                        y: painting.y,
+                        z: painting.z,
+                        pitch: 0,
+                        yaw: 0,
+                        head_pitch: 0,
+                        data: painting.facing,
+                    });
+                    player.send_cb(&cb::EntityMetadata::painting(painting.id, painting.variant));
+                } else if !visible && player.known_entities.remove(&painting.id) {
+                    player.send_cb(&cb::RemoveEntities {
+                        entity_ids: vec![painting.id],
+                    });
+                }
+            }
+
+            // --- Vehicle tracking ---
+            for vehicle in &vehicle_snapshots {
+                let dx = vehicle.x - player.x;
+                let dy = vehicle.y - player.y;
+                let dz = vehicle.z - player.z;
+                let visible = vehicle.dim == player.dim
+                    && dx * dx + dy * dy + dz * dz <= range_sq;
+                if visible && !player.known_entities.contains(&vehicle.id) {
+                    player.known_entities.insert(vehicle.id);
+                    let yaw8 = (vehicle.yaw * 256.0 / 360.0).floor() as i8;
+                    player.send_cb(&cb::AddEntity {
+                        entity_id: vehicle.id,
+                        uuid: vehicle.uuid,
+                        entity_type: vehicle.entity_type,
+                        x: vehicle.x,
+                        y: vehicle.y,
+                        z: vehicle.z,
+                        pitch: 0,
+                        yaw: yaw8,
+                        head_pitch: yaw8,
+                        data: 0,
+                    });
+                    player.send_cb(&cb::SetPassengers {
+                        entity_id: vehicle.id,
+                        passengers: vehicle
+                            .passenger_entity
+                            .into_iter()
+                            .collect::<Vec<i32>>(),
+                    });
+                } else if !visible && player.known_entities.remove(&vehicle.id) {
+                    player.send_cb(&cb::RemoveEntities {
+                        entity_ids: vec![vehicle.id],
                     });
                 }
             }

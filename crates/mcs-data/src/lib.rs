@@ -366,6 +366,23 @@ pub fn is_transparent(id: u16) -> bool {
     )
 }
 
+/// Light opacity of a block state: `0` for fully transparent blocks (direct sky light
+/// passes straight down), `15` for opaque blocks (block all light), and small values for
+/// partially transparent blocks (leaves and liquids absorb 1 level per block). Non-solid
+/// decorations such as saplings, rails, redstone wire, ladders and buttons do not block
+/// light.
+pub fn light_opacity(id: u16) -> u8 {
+    let name = block_name(id);
+    if name.ends_with("_leaves") || name == "water" || name == "lava" {
+        return 1;
+    }
+    if is_transparent(id) || !is_solid(id) {
+        0
+    } else {
+        15
+    }
+}
+
 /// Blocks that can be replaced when placing another block into them.
 pub fn is_replaceable(id: u16) -> bool {
     name_in(
